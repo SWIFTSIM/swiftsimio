@@ -6,6 +6,7 @@ from swiftsimio.conversions import (
     UnsupportedCosmologyError,
 )
 from swiftsimio import load
+import numpy as np
 from numpy import isclose
 
 
@@ -44,9 +45,9 @@ def test_decaying_dm_raises(cosmological_volume_only_single):
     """Decaying DM cannot be handled by astropy, so conversion should raise."""
     data = load(cosmological_volume_only_single)
     cosmo = dict(data.metadata.cosmology_raw)
-    cosmo["Omega_dcdm_ini"] = [0.265]
-    cosmo["Omega_dcdm"] = [0.224]
-    cosmo["Gamma_dcdm"] = [12.0]
+    cosmo["Omega_dcdm_ini"] = np.array([0.265])
+    cosmo["Omega_dcdm"] = np.array([0.224])
+    cosmo["Gamma_dcdm"] = np.array([12.0])
 
     with pytest.raises(UnsupportedCosmologyError, match="decaying dark matter"):
         swift_cosmology_to_astropy(cosmo=cosmo, units=data.metadata.units)
@@ -56,9 +57,9 @@ def test_zero_decaying_dm_ok(cosmological_volume_only_single):
     """Zero decaying DM fractions are a plain cosmology that astropy can handle."""
     data = load(cosmological_volume_only_single)
     cosmo = dict(data.metadata.cosmology_raw)
-    cosmo["Omega_dcdm_ini"] = [0.0]
-    cosmo["Omega_dcdm"] = [0.0]
-    cosmo["Gamma_dcdm"] = [0.0]
+    cosmo["Omega_dcdm_ini"] = np.array([0.0])
+    cosmo["Omega_dcdm"] = np.array([0.0])
+    cosmo["Gamma_dcdm"] = np.array([0.0])
 
     swift_cosmology_to_astropy(cosmo=cosmo, units=data.metadata.units)
 
@@ -66,8 +67,12 @@ def test_zero_decaying_dm_ok(cosmological_volume_only_single):
 @pytest.mark.parametrize(
     "unsupported",
     [
-        {"Omega_dcdm_ini": [0.265], "Omega_dcdm": [0.224], "Gamma_dcdm": [12.0]},
-        {"deg_nu": [1.5]},
+        {
+            "Omega_dcdm_ini": np.array([0.265]),
+            "Omega_dcdm": np.array([0.224]),
+            "Gamma_dcdm": np.array([12.0]),
+        },
+        {"deg_nu": np.array([1.5])},
     ],
 )
 def test_unsupported_cosmology_lazy_error(cosmological_volume_only_single, unsupported):
