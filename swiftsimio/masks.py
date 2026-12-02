@@ -8,6 +8,7 @@ from pathlib import Path
 from swiftsimio.metadata.field.attr_reader import (
     load_field_units as _load_field_units,
     load_field_cosmo_factor as _load_field_cosmo_factor,
+    load_field_h_factor as _load_field_h_factor,
     load_field_physical as _load_field_physical,
 )
 from swiftsimio.metadata.objects import SWIFTMetadata
@@ -159,7 +160,7 @@ class SWIFTMask(HandleProvider):
             # Each and every particle type has its own cell counts, offsets,
             # and hence masks.
             self._group_mapping = {
-                group: f"_{group}" for group in self.metadata.present_group_names
+                group: f"_{group}" for group in self.maskable_group_names
             }
         else:
             # We actually only have _one_ mask!
@@ -188,8 +189,7 @@ class SWIFTMask(HandleProvider):
             # Each and every particle type has its own cell counts, offsets,
             # and hence masks.
             self._group_size_mapping = {
-                f"{group}_size": f"_{group}_size"
-                for group in self.metadata.present_group_names
+                f"{group}_size": f"_{group}_size" for group in self.maskable_group_names
             }
         else:
             # We actually only have _one_ mask!
@@ -216,12 +216,28 @@ class SWIFTMask(HandleProvider):
         self._update_list = (
             # Each and every particle type has its own cell counts, offsets,
             # and hence masks:
-            [f"_{group}" for group in self.metadata.present_group_names]
+            [f"_{group}" for group in self.maskable_group_names]
             if self.metadata.shared_cell_counts is None
             # Or there is only one shared mask:
             else ["_shared"]
         )
         return self._update_list
+
+    @property
+    def maskable_groups(self) -> list[tuple[str, str]]:
+        """Return particle groups that have cell metadata available."""
+        groups = list(
+            zip(self.metadata.present_groups, self.metadata.present_group_names)
+        )
+        cell_names = getattr(self.metadata, "cell_group_names", None)
+        if cell_names is None:
+            return groups
+        return [(group, name) for group, name in groups if group in cell_names]
+
+    @property
+    def maskable_group_names(self) -> list[str]:
+        """Return public names for particle groups with cell metadata."""
+        return [name for _, name in self.maskable_groups]
 
     def __getattr__(self, name: str) -> np.ndarray:
         """
@@ -306,8 +322,14 @@ class SWIFTMask(HandleProvider):
 
         cell_handle = self.handle["Cells"]
         count_handle = cell_handle["Counts"]
-        metadata_handle = cell_handle["Meta-data"]
-        centers_values = cell_handle["Centres"][...]
+        try:
+            metadata_handle = cell_handle["Meta-data"]
+        except KeyError:
+            # GUSTEAU uses identifier-safe group names.
+            metadata_handle = cell_handle["Metadata"]
+        spatial_factor = getattr(self.metadata, "spatial_h_factor", 1.0)
+        centers_values = cell_handle["Centres"][...] * spatial_factor
+        cell_size_values = metadata_handle.attrs["size"] * spatial_factor
         if (
             "MinPositions" in cell_handle.keys()
             and "MaxPositions" in cell_handle.keys()
@@ -330,28 +352,26 @@ class SWIFTMask(HandleProvider):
             self.offsets["shared"] = offset_handle[self.metadata.shared_cell_counts][:]
             self.counts["shared"] = count_handle[self.metadata.shared_cell_counts][:]
         else:
-            for group, group_name in zip(
-                self.metadata.present_groups, self.metadata.present_group_names
-            ):
-                self.offsets[group_name] = offset_handle[group][:]
-                self.counts[group_name] = count_handle[group][:]
+            cell_names = getattr(self.metadata, "cell_group_names", None) or {}
+            for group, group_name in self.maskable_groups:
+                cell_group = cell_names.get(group, group)
+                self.offsets[group_name] = offset_handle[cell_group][:]
+                self.counts[group_name] = count_handle[cell_group][:]
 
         if minpos_handle is not None and maxpos_handle is not None:
-            for group, group_name in zip(
-                self.metadata.present_groups, self.metadata.present_group_names
-            ):
-                minpos_values = minpos_handle[group][:]
-                maxpos_values = maxpos_handle[group][:]
+            cell_names = getattr(self.metadata, "cell_group_names", None) or {}
+            for group, group_name in self.maskable_groups:
+                cell_group = cell_names.get(group, group)
+                minpos_values = minpos_handle[cell_group][:] * spatial_factor
+                maxpos_values = maxpos_handle[cell_group][:] * spatial_factor
                 self.minpositions[group_name] = np.where(
-                    centers_values - 0.5 * metadata_handle.attrs["size"]
-                    < minpos_values,
-                    centers_values - 0.5 * metadata_handle.attrs["size"],
+                    centers_values - 0.5 * cell_size_values < minpos_values,
+                    centers_values - 0.5 * cell_size_values,
                     minpos_values,
                 )
                 self.maxpositions[group_name] = np.where(
-                    centers_values + 0.5 * metadata_handle.attrs["size"]
-                    > maxpos_values,
-                    centers_values + 0.5 * metadata_handle.attrs["size"],
+                    centers_values + 0.5 * cell_size_values > maxpos_values,
+                    centers_values + 0.5 * cell_size_values,
                     maxpos_values,
                 )
         else:
@@ -374,10 +394,10 @@ class SWIFTMask(HandleProvider):
                 )
             # +/- 0.5 here is the cell size itself:
             self.minpositions["shared"] = (
-                centers_values - (pad_cells + 0.5) * metadata_handle.attrs["size"]
+                centers_values - (pad_cells + 0.5) * cell_size_values
             )
             self.maxpositions["shared"] = (
-                centers_values + (pad_cells + 0.5) * metadata_handle.attrs["size"]
+                centers_values + (pad_cells + 0.5) * cell_size_values
             )
         # Only want to compute this once (even if it is fast, we do not
         # have a reliable stable sort in the case where cells do not
@@ -424,13 +444,13 @@ class SWIFTMask(HandleProvider):
                 scale_exponent=1,
             )
         if minpos_handle is None and maxpos_handle is None:
-            for group_name in self.metadata.present_group_names:
+            for group_name in self.maskable_group_names:
                 self.minpositions[group_name] = self.minpositions["shared"]
                 self.maxpositions[group_name] = self.maxpositions["shared"]
 
         # Note that we cannot assume that these are cubic, unfortunately.
         self.cell_size = cosmo_array(
-            metadata_handle.attrs["size"],
+            cell_size_values,
             units=self.units.length,
             comoving=True,
             scale_factor=self.metadata.scale_factor,
@@ -530,6 +550,7 @@ class SWIFTMask(HandleProvider):
             unit = _load_field_units(field_attributes, self.metadata.units)
             physical = _load_field_physical(field_attributes)
             cf = _load_field_cosmo_factor(field_attributes, self.metadata)
+            h_factor = _load_field_h_factor(field_attributes, self.metadata)
 
             if isinstance(h5file, (h5py.File, h5py.Group)):
                 # When reading from a local HDF5 file this is faster than
@@ -540,6 +561,9 @@ class SWIFTMask(HandleProvider):
                 # Otherwise, assume we can just index the dataset. This
                 # generates a single http request for remote datasets.
                 data = h5file[handle][current_mask, ...]
+
+        if h_factor != 1.0:
+            data = data * h_factor
 
         # Wrap result in a cosmo_array
         data = cosmo_array(
@@ -611,7 +635,7 @@ class SWIFTMask(HandleProvider):
             # particles may drift from their cells, mask each type separately
             cell_mask = {
                 group_name: np.ones(len(self.centers), dtype=bool)
-                for group_name in self.metadata.present_group_names
+                for group_name in self.maskable_group_names
             }
         if restrict is None:
             return cell_mask
@@ -645,7 +669,7 @@ class SWIFTMask(HandleProvider):
             group_names = (
                 ["shared"]
                 if self.metadata.output_type in _GROUPCAT_OUTPUT_TYPES
-                else self.metadata.present_group_names
+                else self.maskable_group_names
             )
             for group_name in group_names:
                 # selection intersects one of the 3 periodic copies of a cell:
@@ -687,7 +711,7 @@ class SWIFTMask(HandleProvider):
 
                 this_mask = [[o, c + o] for c, o in zip(counts, offsets)]
 
-                setattr(self, data_name, np.array(this_mask))
+                setattr(self, data_name, np.array(this_mask, dtype=np.int64))
                 setattr(self, f"{data_name}_size", np.sum(counts))
 
             else:

@@ -26,6 +26,7 @@ from swiftsimio.metadata.field.attr_reader import (
     load_field_description as _load_field_description,
     load_field_compression as _load_field_compression,
     load_field_cosmo_factor as _load_field_cosmo_factor,
+    load_field_h_factor as _load_field_h_factor,
     load_field_physical as _load_field_physical,
     load_field_valid_transform as _load_field_valid_transform,
 )
@@ -37,6 +38,11 @@ import numpy as np
 
 from typing import Callable
 from pathlib import Path
+
+
+def _apply_fixed_factor(data: np.ndarray, factor: float) -> np.ndarray:
+    """Apply a fixed cosmology factor without changing dtype when it is unity."""
+    return data if factor == 1.0 else factor * data
 
 
 def _generate_getter(
@@ -130,6 +136,7 @@ def _generate_getter(
                     attributes = handle[field].attrs
                     unit = _load_field_units(attributes, self.metadata.units)
                     cf = _load_field_cosmo_factor(attributes, self.metadata)
+                    h_factor = _load_field_h_factor(attributes, self.metadata)
                     description = _load_field_description(attributes)
                     compression = _load_field_compression(attributes)
                     physical = _load_field_physical(attributes)
@@ -145,12 +152,15 @@ def _generate_getter(
                             self,
                             f"_{name}",
                             cosmo_array(
-                                read_ranges_from_file(
-                                    handle[field],
-                                    mask,
-                                    output_shape=output_shape,
-                                    output_type=output_type,
-                                    columns=columns,
+                                _apply_fixed_factor(
+                                    read_ranges_from_file(
+                                        handle[field],
+                                        mask,
+                                        output_shape=output_shape,
+                                        output_type=output_type,
+                                        columns=columns,
+                                    ),
+                                    h_factor,
                                 ),
                                 unit,
                                 cosmo_factor=cf,
@@ -167,10 +177,13 @@ def _generate_getter(
                             cosmo_array(
                                 # Only use column data if array is multidimensional,
                                 # otherwise we will crash here
-                                (
-                                    handle[field][:, columns]
-                                    if handle[field].ndim > 1
-                                    else handle[field][:]
+                                _apply_fixed_factor(
+                                    (
+                                        handle[field][:, columns]
+                                        if handle[field].ndim > 1
+                                        else handle[field][:]
+                                    ),
+                                    h_factor,
                                 ),
                                 unit,
                                 cosmo_factor=cf,
@@ -372,10 +385,13 @@ class __SWIFTGroupDataset(HandleProvider):
         Initially set all of the _{name} values to None. If it doesn't _exist_ in the
         file, the variable is not created.
         """
+        # Resolve the group before checking its members. hdfstream's path membership
+        # test can miss members when an intermediate group is a soft link.
+        group = self.handle[self.group]
         for field_name, field_path in zip(
             self.group_metadata.field_names, self.group_metadata.field_paths
         ):
-            if field_path in self.handle:
+            if field_path.rsplit("/", 1)[-1] in group:
                 setattr(self, f"_{field_name}", None)
             else:
                 raise AttributeError(
@@ -399,7 +415,12 @@ class __SWIFTGroupDataset(HandleProvider):
         str
             The file location and available fields.
         """
-        field_names = ", ".join(self.group_metadata.field_names)
+        field_names = ", ".join(
+            [
+                *self.group_metadata.field_names,
+                *self.group_metadata.subgroups.keys(),
+            ]
+        )
         return f"SWIFT dataset at {self.filename}. \nAvailable fields: {field_names}"
 
     def __repr__(self) -> str:
@@ -586,7 +607,9 @@ def _generate_datasets(
     group = group_metadata.group
     group_name = group_metadata.group_name
 
-    group_nice_name = group_metadata.metadata.get_nice_name(group)
+    root_group = group_metadata.root_group
+    group_nice_name = group_metadata.metadata.get_nice_name(root_group)
+    nested_name = "".join(group.removeprefix(root_group).strip("/").split("/"))
 
     # Mask is an object that contains all masks for all possible datasets.
     mask_array = getattr(mask, group_name, None)
@@ -672,8 +695,18 @@ def _generate_datasets(
             _generate_deleter(group_attribute_name),
         )
 
+    for subgroup_name, subgroup_metadata in group_metadata.subgroups.items():
+        this_dataset_dict[subgroup_name] = _generate_datasets(
+            filename,
+            subgroup_metadata,
+            mask,
+            handle=handle,
+        )
+
     ThisDataset = type(
-        f"{group_nice_name}Dataset", this_dataset_bases, this_dataset_dict
+        f"{group_nice_name}{nested_name}Dataset",
+        this_dataset_bases,
+        this_dataset_dict,
     )
     empty_dataset = ThisDataset(filename, group_metadata, handle=handle)
 

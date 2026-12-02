@@ -72,7 +72,7 @@ docs = [
     "sphinx_design",
 ]
 hdfstream = [
-    "hdfstream >= 0.0.23",
+    "hdfstream >= 0.0.27",
 ]
 all = [
     "swiftsimio[dev,docs,hdfstream]"

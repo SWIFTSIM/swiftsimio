@@ -16,6 +16,15 @@ from swiftsimio.conversions import swift_cosmology_to_astropy
 from swiftsimio import metadata
 from swiftsimio.objects import cosmo_array, cosmo_quantity, cosmo_factor, _AHelper
 from swiftsimio._handle_provider import HandleProvider
+from swiftsimio._file_utils import is_dataset
+from swiftsimio.metadata.gusteau import (
+    METADATA_PATHS,
+    cell_group_names,
+    is_gusteau_file,
+    normalise_metadata_attributes,
+    particle_group_names,
+    spatial_h_factor,
+)
 from abc import ABC, abstractmethod
 
 import re
@@ -59,6 +68,7 @@ class SWIFTMetadata(HandleProvider, ABC):
 
     handle : h5py.File
         File handle to read metadata from.
+
     """
 
     # Underlying path to the file that this metadata is associated with.
@@ -99,6 +109,7 @@ class SWIFTMetadata(HandleProvider, ABC):
             self.units = units
         else:
             self.units = SWIFTUnits(filename, handle=self.handle)
+        self._is_gusteau = is_gusteau_file(self.handle)
 
         # don't _close_handle_if_manager here in the ABC, let derived classes close
 
@@ -142,7 +153,13 @@ class SWIFTMetadata(HandleProvider, ABC):
         """Load the metadata as specified in metadata.metadata_fields."""
         for field, name in metadata.metadata_fields.metadata_fields_to_read.items():
             try:
-                setattr(self, name, dict(self.handle[field].attrs))
+                path = METADATA_PATHS.get(field, field) if self._is_gusteau else field
+                attributes = dict(self.handle[path].attrs)
+                if self._is_gusteau:
+                    attributes = normalise_metadata_attributes(
+                        field, attributes, handle=self.handle
+                    )
+                setattr(self, name, attributes)
             except KeyError:
                 setattr(self, name, None)
 
@@ -167,6 +184,13 @@ class SWIFTMetadata(HandleProvider, ABC):
 
     def postprocess_header(self) -> None:
         """Do some minor postprocessing on the header to local variables."""
+        if "Scale-factor" not in self.header and self.cosmology_raw is not None:
+            scale_factor = self.cosmology_raw.get(
+                "Scale-factor", self.cosmology_raw.get("Scale_factor")
+            )
+            if scale_factor is not None:
+                self.header["Scale-factor"] = np.atleast_1d(scale_factor)
+
         # We need the scale factor to initialize `cosmo_array`s, so start with the float
         # items including the scale factor.
         # These must be unpacked as they are stored as length-1 arrays
@@ -215,6 +239,13 @@ class SWIFTMetadata(HandleProvider, ABC):
             except KeyError:
                 # Must not be present, just skip it
                 continue
+
+        # Some Gadget-family inputs store a scalar box size. GUSTEAU preserves that
+        # representation, while SWIFTsimIO consistently exposes one value per axis.
+        if "BoxSize" in self.header:
+            raw_boxsize = np.atleast_1d(self.header["BoxSize"])
+            if raw_boxsize.size == 1 and getattr(self, "dimension", 1) > 1:
+                self.header["BoxSize"] = np.repeat(raw_boxsize, int(self.dimension))
         # need the scale factor first for cosmology on other header attributes
         if not hasattr(self, "scale_factor"):
             # This must always be present for the initialisation of cosmology properties
@@ -338,8 +369,11 @@ class SWIFTMetadata(HandleProvider, ABC):
                 try:
                     self.snapshot_date = datetime.strptime(snapshot_date, "%c\n")
                 except ValueError:
-                    # Oh dear this has gone _very_wrong. Let's just keep it as a string.
-                    self.snapshot_date = snapshot_date
+                    try:
+                        self.snapshot_date = datetime.fromisoformat(snapshot_date)
+                    except ValueError:
+                        # Keep unknown date formats available without blocking reads.
+                        self.snapshot_date = snapshot_date
         except KeyError:
             # Old file
             pass
@@ -626,6 +660,9 @@ class SWIFTGroupMetadata(HandleProvider):
 
     handle : h5py.File
         File handle to read metadata from.
+
+    root_group : str, optional
+        Top-level data group whose public name and mask are inherited by nested groups.
     """
 
     filename: Path
@@ -638,10 +675,12 @@ class SWIFTGroupMetadata(HandleProvider):
         metadata: "SWIFTMetadata",
         scale_factor: float,
         handle: h5py.File,
+        root_group: str | None = None,
     ) -> None:
         super().__init__(filename, handle=handle)
         self.group = group
         self.group_name = group_name
+        self.root_group = group if root_group is None else root_group
         self.metadata = metadata
         self.units = metadata.units
         self.scale_factor = scale_factor
@@ -692,15 +731,38 @@ class SWIFTGroupMetadata(HandleProvider):
         return
 
     def load_field_names(self) -> None:
-        """Load in only the field names."""
-        # Skip fields which are groups themselves
+        """Discover fields and any nested GUSTEAU particle groups."""
         self.field_paths = []
         self.field_names = []
-        for item in self.handle[f"{self.group}"].keys():
-            # Skip fields which are groups themselves
-            if f"{self.group}/{item}" not in self.metadata.present_groups:
-                self.field_paths.append(f"{self.group}/{item}")
-                self.field_names.append(_convert_snake_to_camel(item))
+        self.subgroups = {}
+        group = self.handle[self.group]
+        exposed_groups = set(self.metadata.present_groups)
+        for item in group.keys():
+            field_path = f"{self.group}/{item}"
+            if field_path in exposed_groups:
+                continue
+
+            public_name = _convert_snake_to_camel(item)
+            if self.metadata._is_gusteau:
+                try:
+                    field = group[item]
+                except KeyError:
+                    # A translated snapshot can contain a dangling field alias.
+                    continue
+                if not is_dataset(field):
+                    self.subgroups[public_name] = SWIFTGroupMetadata(
+                        self.filename,
+                        group=field_path,
+                        group_name=self.group_name,
+                        metadata=self.metadata,
+                        scale_factor=self.scale_factor,
+                        handle=self.handle,
+                        root_group=self.root_group,
+                    )
+                    continue
+
+            self.field_paths.append(field_path)
+            self.field_names.append(public_name)
 
         return
 
@@ -814,12 +876,21 @@ class SWIFTUnits(HandleProvider):
         also contains the metadata information that connects the unyt
         objects to the names that are stored in the SWIFT snapshots.
         """
-        self.units = {
-            name: unyt.unyt_quantity(
-                value[0], units=metadata.unit_types.unit_names_to_unyt[name]
-            )
-            for name, value in self.handle["Units"].attrs.items()
+        unit_attributes = self.handle["Units"].attrs
+        translated_names = {
+            "Unit mass in cgs (U_M)": "Unit_mass_CGS",
+            "Unit length in cgs (U_L)": "Unit_length_CGS",
+            "Unit time in cgs (U_t)": "Unit_time_CGS",
+            "Unit current in cgs (U_I)": "Unit_current_CGS",
+            "Unit temperature in cgs (U_T)": "Unit_temperature_CGS",
         }
+        self.units = {}
+        for name, unit in metadata.unit_types.unit_names_to_unyt.items():
+            attribute_name = name if name in unit_attributes else translated_names[name]
+            value = np.asarray(unit_attributes[attribute_name])
+            self.units[name] = unyt.unyt_quantity(
+                value.item() if value.ndim == 0 else value.flat[0], units=unit
+            )
 
         # We now unpack this into variables.
         self.mass = metadata.unit_types.find_nearest_base_unit(
@@ -911,10 +982,30 @@ class SWIFTSnapshotMetadata(SWIFTMetadata):
     ) -> None:
         super().__init__(filename, units=units, handle=handle)
         self.get_metadata()
+        self.particle_type_names = (
+            particle_group_names(self.handle) if self._is_gusteau else {}
+        )
+        self.spatial_h_factor = (
+            spatial_h_factor(self.handle) if self._is_gusteau else 1.0
+        )
+        self.cell_group_names = (
+            cell_group_names(self.handle) if self._is_gusteau else None
+        )
         self.get_named_column_metadata()
         self.get_mapping_metadata()
 
         self.postprocess_header()
+
+        for group, name in self.particle_type_names.items():
+            default_name = metadata.particle_types.particle_name_underscores[group]
+            for table in (self.mass_table, self.initial_mass_table):
+                setattr(table, name, getattr(table, default_name))
+
+        for group, name in zip(self.present_groups, self.present_group_names):
+            if not group.startswith("PartType"):
+                continue
+            particle_type = int(group.removeprefix("PartType"))
+            setattr(self, f"n_{name}", self.num_part[particle_type])
 
         self.load_groups()
         self.extract_cosmology()
@@ -1010,7 +1101,9 @@ class SWIFTSnapshotMetadata(SWIFTMetadata):
             List of names to expose.
         """
         return [
-            metadata.particle_types.particle_name_underscores[x]
+            self.particle_type_names.get(
+                x, metadata.particle_types.particle_name_underscores[x]
+            )
             for x in self.present_groups
         ]
 

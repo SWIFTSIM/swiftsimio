@@ -77,14 +77,33 @@ if ASTROPY_AVAILABLE:
             An instance of ``astropy.cosmology.Cosmology`` filled with the
             correct parameters.
         """
-        H0 = unyt_quantity(cosmo["H0 [internal units]"][0], units=1.0 / units.time)
 
-        Omega_b = cosmo["Omega_b"][0]
-        Omega_lambda = cosmo["Omega_lambda"][0]
-        Omega_r = cosmo["Omega_r"][0]
-        Omega_m = cosmo["Omega_m"][0]
-        w_0 = cosmo["w_0"][0]
-        w_a = cosmo["w_a"][0]
+        def first_value(name: str, default: float | None = None) -> float:
+            """Read a scalar cosmology value regardless of attribute shape."""
+            try:
+                value = np.asarray(cosmo[name])
+            except KeyError:
+                if default is None:
+                    raise
+                return default
+            return value.item() if value.ndim == 0 else value.flat[0]
+
+        try:
+            H0_internal = first_value("H0 [internal units]")
+        except KeyError:
+            h = first_value("h")
+            H0_per_second = (
+                100.0 * h * astropy_units.km / astropy_units.s / astropy_units.Mpc
+            ).to_value("1/s")
+            H0_internal = H0_per_second * units.time.to_value("s")
+        H0 = unyt_quantity(H0_internal, units=1.0 / units.time)
+
+        Omega_b = first_value("Omega_b", 0.0)
+        Omega_m = first_value("Omega_m")
+        Omega_lambda = first_value("Omega_lambda", 1.0 - Omega_m)
+        Omega_r = first_value("Omega_r", 0.0)
+        w_0 = first_value("w_0", -1.0)
+        w_a = first_value("w_a", 0.0)
 
         # For backwards compatibility with previous cosmology constructs
         # in snapshots

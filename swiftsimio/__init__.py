@@ -25,6 +25,7 @@ from swiftsimio.metadata.objects import (
     SWIFTSOAPMetadata,
     _metadata_discriminator,
 )
+from swiftsimio.metadata.gusteau import is_gusteau_file
 import swiftsimio.accelerated as accelerated
 import swiftsimio.objects as objects
 from swiftsimio.objects import cosmo_array, cosmo_quantity
@@ -65,7 +66,7 @@ name = "swiftsimio"
 
 def validate_file(filename: str) -> bool:
     """
-    Check that the provided file is a SWIFT dataset.
+    Check that the provided file is a supported simulation dataset.
 
     Parameters
     ----------
@@ -75,20 +76,23 @@ def validate_file(filename: str) -> bool:
     Returns
     -------
     bool
-        If ``filename`` is a SWIFT dataset return ``True``,
+        If ``filename`` is a supported dataset return ``True``,
         otherwise raise exception.
 
     Raises
     ------
-    KeyError
-        If the file is not a SWIFT data file.
+    IOError
+        If the file is not a supported data file.
     """
     try:
         with open_path_or_handle(filename) as handle:
-            if handle["Code"].attrs["Code"] != b"SWIFT":
+            code = handle["Code"].attrs["Code"]
+            if isinstance(code, bytes):
+                code = code.decode("utf-8")
+            if code != "SWIFT" and not is_gusteau_file(handle):
                 raise KeyError
     except KeyError:
-        raise IOError("File is not of SWIFT data type")
+        raise IOError("File is not a supported simulation data type")
 
     return True
 

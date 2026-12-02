@@ -7,7 +7,26 @@ from swiftsimio.metadata.objects import (
 )
 
 import h5py
+import numpy as np
 import unyt
+
+
+def _get_attribute(
+    field_attributes: h5py.AttributeManager,
+    *names: str,
+    default: object = None,
+) -> object:
+    """Get the first available spelling of an HDF5 field attribute."""
+    for name in names:
+        if name in field_attributes:
+            return field_attributes[name]
+    return default
+
+
+def _scalar(value: object) -> object:
+    """Extract a scalar from either scalar or one-element attribute values."""
+    array = np.asarray(value)
+    return array.item() if array.ndim == 0 else array.flat[0]
 
 
 def load_field_units(
@@ -40,7 +59,14 @@ def load_field_units(
     for unit_type, unit in unit_dict.items():
         # We store the 'unit exponent' in the SWIFT metadata. This corresponds to the
         # power that we need to raise each unit to, to construct the units for this field.
-        unit_exponent = field_attributes[f"U_{unit_type} exponent"][0]
+        unit_exponent = _scalar(
+            _get_attribute(
+                field_attributes,
+                f"U_{unit_type} exponent",
+                f"U_{unit_type}_exponent",
+                default=0.0,
+            )
+        )
         # Check if the exponent is 0 manually because of float precision
         if unit_exponent != 0.0:
             units = units * unit**unit_exponent
@@ -95,10 +121,13 @@ def load_field_compression(field_attributes: h5py.AttributeManager) -> str:
     str
         The compression filter description.
     """
-    if not field_attributes.get("Is Compressed", True):
+    if not _scalar(_get_attribute(field_attributes, "Is Compressed", default=True)):
         return "Not compressed."
-    comp = field_attributes.get(
-        "Lossy compression filter", "No compression info available"
+    comp = _get_attribute(
+        field_attributes,
+        "Lossy compression filter",
+        "Lossy_compression",
+        default="No compression info available",
     )
     if hasattr(comp, "decode"):
         comp = comp.decode("utf-8")
@@ -124,9 +153,34 @@ def load_field_cosmo_factor(
     ~swiftsimio.objects.cosmo_factor
         The cosmology information for the field.
     """
-    return cosmo_factor.create(
-        metadata.scale_factor, field_attributes.get("a-scale exponent", [0.0])[0]
+    exponent = _scalar(
+        _get_attribute(
+            field_attributes,
+            "a-scale exponent",
+            "a_scale_exponent",
+            default=0.0,
+        )
     )
+    return cosmo_factor.create(metadata.scale_factor, exponent)
+
+
+def load_field_h_factor(
+    field_attributes: h5py.AttributeManager, metadata: SWIFTMetadata
+) -> float:
+    """Return the fixed little-h correction encoded on a translated field."""
+    exponent = _scalar(
+        _get_attribute(
+            field_attributes,
+            "h-scale exponent",
+            "h_scale_exponent",
+            default=0.0,
+        )
+    )
+    if exponent == 0.0:
+        return 1.0
+    cosmology = metadata.cosmology_raw or {}
+    h = _scalar(cosmology.get("h", 1.0))
+    return float(h**exponent)
 
 
 def load_field_physical(field_attributes: h5py.AttributeManager) -> bool:
@@ -143,7 +197,10 @@ def load_field_physical(field_attributes: h5py.AttributeManager) -> bool:
     bool
         The flag for comoving or physical coordinates.
     """
-    return field_attributes.get("Value stored as physical", [0])[0] == 1
+    return (
+        _scalar(_get_attribute(field_attributes, "Value stored as physical", default=0))
+        == 1
+    )
 
 
 def load_field_valid_transform(field_attributes: h5py.AttributeManager) -> bool:
@@ -161,4 +218,13 @@ def load_field_valid_transform(field_attributes: h5py.AttributeManager) -> bool:
         The flag for whether comoving-physical conversion is allowed.
     """
     # defaults to True for backwards compatibility
-    return field_attributes.get("Property can be converted to comoving", [1])[0] == 1
+    return (
+        _scalar(
+            _get_attribute(
+                field_attributes,
+                "Property can be converted to comoving",
+                default=1,
+            )
+        )
+        == 1
+    )
