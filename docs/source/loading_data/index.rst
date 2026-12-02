@@ -115,7 +115,7 @@ interactive shell, but as a summary:
   object, which is an ``astropy.cosmology.w0waCDM`` instance. Some cosmologies
   supported by SWIFT cannot be represented by ``astropy`` (e.g. decaying dark
   matter). Such snapshots still load normally, but accessing
-  ``metadata.cosmology`` raises an ``UnsupportedCosmologyError``. The raw 
+  ``metadata.cosmology`` raises an ``UnsupportedCosmologyError``. The raw
   SWIFT cosmology parameters are always available in ``metadata.cosmology_raw``.
 
 
