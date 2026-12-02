@@ -87,6 +87,7 @@ def swiftsnap() -> None:
     from swiftsimio.metadata.objects import _metadata_discriminator
 
     from swiftsimio.metadata.particle import particle_name_underscores
+    from swiftsimio.conversions import UnsupportedCosmologyError
     from textwrap import wrap
 
     args = parser.parse_args()
@@ -165,7 +166,10 @@ def swiftsnap() -> None:
         time_string = f"Simulation state: z={data.z:.4g}, a={data.a:.4g}, t={data.time.to(data.units.time.units):.4g}"
         print(f"{time_string}")
         print()
-        print(f"Cosmology: {data.cosmology}")
+        try:
+            print(f"Cosmology: {data.cosmology}")
+        except UnsupportedCosmologyError as e:
+            print(f"Cosmology: unavailable ({e.__cause__})")
         print()
 
         # Physics information

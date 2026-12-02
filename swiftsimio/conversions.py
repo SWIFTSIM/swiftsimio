@@ -7,6 +7,21 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from swiftsimio.metadata.objects import SWIFTUnits
 
+
+class UnsupportedCosmologyError(Exception):
+    """
+    Raised when a SWIFT cosmology cannot be represented by :mod:`astropy`.
+
+    Snapshots with such cosmologies can still be loaded: particle data and
+    comoving/physical conversions use the scale factor from the snapshot header
+    and do not rely on the :mod:`astropy` cosmology object. Only the
+    ``metadata.cosmology`` attribute is unavailable; the raw SWIFT cosmology
+    parameters remain available in ``metadata.cosmology_raw``.
+    """
+
+    pass
+
+
 if ASTROPY_AVAILABLE:
     from astropy.cosmology import w0waCDM
     from astropy.cosmology import Cosmology
@@ -45,12 +60,14 @@ if ASTROPY_AVAILABLE:
         if np.isscalar(M_nu_eV):
             M_nu_eV = np.array([M_nu_eV])
         if not (deg_nu == deg_nu.astype(int)).all():
-            raise AttributeError(
-                "SWIFTsimIO uses astropy, which cannot handle this cosmological model."
+            raise UnsupportedCosmologyError(
+                "astropy cannot represent neutrino species with non-integer "
+                f"degeneracies (deg_nu={deg_nu})."
             )
         if not int(N_eff) == deg_nu.astype(int).sum() + int(np.squeeze(N_ur)):
-            raise AttributeError(
-                "SWIFTSimIO uses astropy, which cannot handle this cosmological model."
+            raise UnsupportedCosmologyError(
+                "astropy cannot represent this neutrino configuration "
+                f"(N_eff={N_eff}, deg_nu={deg_nu}, N_ur={np.squeeze(N_ur)})."
             )
         ap_m_nu = [[m] * int(d) for m, d in zip(M_nu_eV, deg_nu)]  # replicate
         ap_m_nu = sum(ap_m_nu, []) + [0.0] * int(
@@ -76,7 +93,21 @@ if ASTROPY_AVAILABLE:
         out : Cosmology
             An instance of ``astropy.cosmology.Cosmology`` filled with the
             correct parameters.
+
+        Raises
+        ------
+        UnsupportedCosmologyError
+            If the SWIFT cosmology uses features that :mod:`astropy` cannot
+            represent (e.g. decaying dark matter).
         """
+
+        for key in ("Omega_dcdm_ini", "Omega_dcdm"):
+            if key in cosmo and np.any(np.asarray(cosmo[key]) != 0):
+                raise UnsupportedCosmologyError(
+                    "astropy cannot represent cosmologies with decaying dark "
+                    f"matter ({key}={np.squeeze(cosmo[key])})."
+                )
+
         H0 = unyt_quantity(cosmo["H0 [internal units]"][0], units=1.0 / units.time)
 
         Omega_b = cosmo["Omega_b"][0]

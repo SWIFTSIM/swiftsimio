@@ -112,7 +112,11 @@ interactive shell, but as a summary:
   ``meta.snapshot_date`` (a :mod:`datetime` object describing when the
   snapshot was written to disk).
 + If you have ``astropy`` installed, you can also use the ``metadata.cosmology``
-  object, which is an ``astropy.cosmology.w0waCDM`` instance.
+  object, which is an ``astropy.cosmology.w0waCDM`` instance. Some cosmologies
+  supported by SWIFT cannot be represented by ``astropy`` (e.g. decaying dark
+  matter). Such snapshots still load normally, but accessing
+  ``metadata.cosmology`` raises an ``UnsupportedCosmologyError``. The raw 
+  SWIFT cosmology parameters are always available in ``metadata.cosmology_raw``.
 
 
 Reading particle data

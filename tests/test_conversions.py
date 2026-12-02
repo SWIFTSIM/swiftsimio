@@ -1,6 +1,10 @@
 """Tests conversions from SWIFT internals to astropy."""
 
-from swiftsimio.conversions import swift_cosmology_to_astropy
+import pytest
+from swiftsimio.conversions import (
+    swift_cosmology_to_astropy,
+    UnsupportedCosmologyError,
+)
 from swiftsimio import load
 from numpy import isclose
 
@@ -34,3 +38,53 @@ def test_nonzero_tcmb(cosmological_volume):
     output_cosmology = swift_cosmology_to_astropy(cosmo=cosmo, units=units)
 
     assert isclose(output_cosmology.Ogamma0, 0.1)
+
+
+def test_decaying_dm_raises(cosmological_volume_only_single):
+    """Decaying DM cannot be handled by astropy, so conversion should raise."""
+    data = load(cosmological_volume_only_single)
+    cosmo = dict(data.metadata.cosmology_raw)
+    cosmo["Omega_dcdm_ini"] = [0.265]
+    cosmo["Omega_dcdm"] = [0.224]
+    cosmo["Gamma_dcdm"] = [12.0]
+
+    with pytest.raises(UnsupportedCosmologyError, match="decaying dark matter"):
+        swift_cosmology_to_astropy(cosmo=cosmo, units=data.metadata.units)
+
+
+def test_zero_decaying_dm_ok(cosmological_volume_only_single):
+    """Zero decaying DM fractions are a plain cosmology that astropy can handle."""
+    data = load(cosmological_volume_only_single)
+    cosmo = dict(data.metadata.cosmology_raw)
+    cosmo["Omega_dcdm_ini"] = [0.0]
+    cosmo["Omega_dcdm"] = [0.0]
+    cosmo["Gamma_dcdm"] = [0.0]
+
+    swift_cosmology_to_astropy(cosmo=cosmo, units=data.metadata.units)
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        {"Omega_dcdm_ini": [0.265], "Omega_dcdm": [0.224], "Gamma_dcdm": [12.0]},
+        {"deg_nu": [1.5]},
+    ],
+)
+def test_unsupported_cosmology_lazy_error(cosmological_volume_only_single, unsupported):
+    """
+    Unsupported cosmologies should not stop us loading data.
+
+    Only accessing ``metadata.cosmology`` should raise.
+    """
+    data = load(cosmological_volume_only_single)
+    expected_coordinates = data.gas.coordinates.to_physical_value("Mpc")
+
+    data = load(cosmological_volume_only_single)
+    data.metadata.cosmology_raw.update(unsupported)
+    data.metadata.extract_cosmology()
+
+    with pytest.raises(UnsupportedCosmologyError, match="cosmology_raw"):
+        data.metadata.cosmology
+    assert isclose(
+        data.gas.coordinates.to_physical_value("Mpc"), expected_coordinates
+    ).all()
