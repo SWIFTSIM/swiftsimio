@@ -100,7 +100,6 @@ if ASTROPY_AVAILABLE:
             If the SWIFT cosmology uses features that :mod:`astropy` cannot
             represent (e.g. decaying dark matter).
         """
-
         for key in ("Omega_dcdm_ini", "Omega_dcdm"):
             if key in cosmo and np.any(np.asarray(cosmo[key]) != 0):
                 raise UnsupportedCosmologyError(
