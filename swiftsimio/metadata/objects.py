@@ -14,7 +14,7 @@ from unyt.array import _iterable
 
 from swiftsimio.conversions import (
     swift_cosmology_to_astropy,
-    UnsupportedCosmologyError,
+    UnavailableCosmologyError,
 )
 from swiftsimio import metadata
 from swiftsimio.objects import cosmo_array, cosmo_quantity, cosmo_factor, _AHelper
@@ -391,10 +391,10 @@ class SWIFTMetadata(HandleProvider, ABC):
         """
         Create an astropy.cosmology object from the internal cosmology system.
 
-        This will be available as ``self.cosmology``. If the cosmology cannot be
-        represented by :mod:`astropy`, the error is stored and raised when
-        ``self.cosmology`` is accessed, so that the rest of the file can still be
-        used.
+        This will be available as ``self.cosmology``. If :mod:`astropy` is not
+        installed, or the cosmology cannot be represented by :mod:`astropy`, the
+        error is stored and raised when ``self.cosmology`` is accessed, so that the
+        rest of the file can still be used.
         """
         if self.cosmology_raw is not None:
             cosmo = self.cosmology_raw
@@ -406,32 +406,32 @@ class SWIFTMetadata(HandleProvider, ABC):
         if cosmo.get("Cosmological run", 0):
             try:
                 self._cosmology = swift_cosmology_to_astropy(cosmo, units=self.units)
-            except UnsupportedCosmologyError as e:
+            except UnavailableCosmologyError as e:
                 self._cosmology_error = e
 
         return
 
     @property
-    def cosmology(self) -> "Cosmology | dict | None":
+    def cosmology(self) -> "Cosmology | None":
         """
         The :mod:`astropy` cosmology object describing this simulation.
 
         Returns
         -------
-        Cosmology | dict | None
-            An ``astropy.cosmology.w0waCDM`` instance; the raw cosmology dictionary
-            if :mod:`astropy` is not installed; or ``None`` for non-cosmological
-            runs.
+        Cosmology | None
+            An ``astropy.cosmology.w0waCDM`` instance, or ``None`` for
+            non-cosmological runs.
 
         Raises
         ------
-        UnsupportedCosmologyError
-            If the simulation's cosmology cannot be represented by :mod:`astropy`.
+        UnavailableCosmologyError
+            If :mod:`astropy` is not installed, or the simulation's cosmology
+            cannot be represented by :mod:`astropy`.
         """
         if self._cosmology_error is not None:
-            raise UnsupportedCosmologyError(
+            raise UnavailableCosmologyError(
                 f"{self._cosmology_error} The metadata.cosmology object is "
-                "therefore unavailable, since using it would give wrong answers. "
+                "therefore unavailable. "
                 "Particle data and comoving/physical conversions are unaffected. "
                 "The raw SWIFT cosmology parameters are available in "
                 "metadata.cosmology_raw."

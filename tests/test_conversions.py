@@ -3,9 +3,10 @@
 import pytest
 from swiftsimio.conversions import (
     swift_cosmology_to_astropy,
-    UnsupportedCosmologyError,
+    UnavailableCosmologyError,
 )
 from swiftsimio import load
+import swiftsimio.conversions
 import numpy as np
 from numpy import isclose
 
@@ -49,7 +50,7 @@ def test_decaying_dm_raises(cosmological_volume_only_single):
     cosmo["Omega_dcdm"] = np.array([0.224])
     cosmo["Gamma_dcdm"] = np.array([12.0])
 
-    with pytest.raises(UnsupportedCosmologyError, match="decaying dark matter"):
+    with pytest.raises(UnavailableCosmologyError, match="decaying dark matter"):
         swift_cosmology_to_astropy(cosmo=cosmo, units=data.metadata.units)
 
 
@@ -88,8 +89,23 @@ def test_unsupported_cosmology_lazy_error(cosmological_volume_only_single, unsup
     data.metadata.cosmology_raw.update(unsupported)
     data.metadata.extract_cosmology()
 
-    with pytest.raises(UnsupportedCosmologyError, match="cosmology_raw"):
+    with pytest.raises(UnavailableCosmologyError, match="cosmology_raw"):
         data.metadata.cosmology
     assert isclose(
         data.gas.coordinates.to_physical_value("Mpc"), expected_coordinates
     ).all()
+
+
+def test_no_astropy_lazy_error(cosmological_volume_only_single, monkeypatch):
+    """
+    Without astropy we should still load data.
+
+    Only accessing ``metadata.cosmology`` should raise.
+    """
+    data = load(cosmological_volume_only_single)
+    monkeypatch.setattr(swiftsimio.conversions, "ASTROPY_AVAILABLE", False)
+    data.metadata.extract_cosmology()
+
+    with pytest.raises(UnavailableCosmologyError, match="astropy is not installed"):
+        data.metadata.cosmology
+    assert data.gas.coordinates is not None

@@ -87,7 +87,7 @@ def swiftsnap() -> None:
     from swiftsimio.metadata.objects import _metadata_discriminator
 
     from swiftsimio.metadata.particle import particle_name_underscores
-    from swiftsimio.conversions import UnsupportedCosmologyError
+    from swiftsimio.conversions import UnavailableCosmologyError
     from textwrap import wrap
 
     args = parser.parse_args()
@@ -168,7 +168,7 @@ def swiftsnap() -> None:
         print()
         try:
             print(f"Cosmology: {data.cosmology}")
-        except UnsupportedCosmologyError as e:
+        except UnavailableCosmologyError as e:
             print(f"Cosmology: unavailable ({e.__cause__})")
         print()
 
