@@ -54,7 +54,7 @@ def swift_neutrinos_to_astropy(
 
     Returns
     -------
-    out : ap_m_nu
+    astropy.units.Quantity
         Array of neutrino masses in eV, replicated according to degeneracy,
         including massless species, as desired by astropy.
     """
@@ -84,15 +84,15 @@ def swift_cosmology_to_astropy(cosmo: dict, units: "SWIFTUnits") -> "Cosmology":
 
     Parameters
     ----------
-    cosmo: dict
+    cosmo : dict
         Cosmology dictionary ready straight out of the SWIFT snapshot.
 
-    units: SWIFTUnits
+    units : SWIFTUnits
         The SWIFT Units instance associated with this snapshot.
 
     Returns
     -------
-    out : Cosmology
+    Cosmology
         An instance of ``astropy.cosmology.Cosmology`` filled with the
         correct parameters.
 
