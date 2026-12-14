@@ -54,11 +54,12 @@ def test_decaying_dm_raises(cosmological_volume_only_single):
         swift_cosmology_to_astropy(cosmo=cosmo, units=data.metadata.units)
 
 
-def test_zero_decaying_dm_ok(cosmological_volume_only_single):
+@pytest.mark.parametrize("Omega_dcdm_ini", [0.0, 1e-16])
+def test_zero_decaying_dm_ok(cosmological_volume_only_single, Omega_dcdm_ini):
     """Zero decaying DM fractions are a plain cosmology that astropy can handle."""
     data = load(cosmological_volume_only_single)
     cosmo = dict(data.metadata.cosmology_raw)
-    cosmo["Omega_dcdm_ini"] = np.array([0.0])
+    cosmo["Omega_dcdm_ini"] = np.array([Omega_dcdm_ini])
     cosmo["Omega_dcdm"] = np.array([0.0])
     cosmo["Gamma_dcdm"] = np.array([0.0])
 

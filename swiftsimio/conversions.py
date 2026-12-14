@@ -105,7 +105,9 @@ def swift_cosmology_to_astropy(cosmo: dict, units: "SWIFTUnits") -> "Cosmology":
     if not ASTROPY_AVAILABLE:
         raise UnavailableCosmologyError("astropy is not installed.")
 
-    if "Omega_dcdm_ini" in cosmo and np.any(np.asarray(cosmo["Omega_dcdm_ini"]) != 0):
+    if "Omega_dcdm_ini" in cosmo and not np.all(
+        np.isclose(cosmo["Omega_dcdm_ini"], 0.0, atol=1e-8)
+    ):
         raise UnavailableCosmologyError(
             "astropy cannot represent cosmologies with decaying dark matter "
             f"(Omega_dcdm_ini={np.squeeze(cosmo['Omega_dcdm_ini'])})."
