@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from astropy.cosmology import Cosmology
 
 
-def _convert_snake_to_camel(name: str) -> str:
+def _convert_camel_to_snake(name: str) -> str:
     """
     Place underscore between words and make all lower case.
 
@@ -739,7 +739,7 @@ class SWIFTGroupMetadata(HandleProvider):
             # Skip fields which are groups themselves
             if f"{self.group}/{item}" not in self.metadata.present_groups:
                 self.field_paths.append(f"{self.group}/{item}")
-                self.field_names.append(_convert_snake_to_camel(item))
+                self.field_names.append(_convert_camel_to_snake(item))
 
         return
 
@@ -806,7 +806,7 @@ class SWIFTGroupMetadata(HandleProvider):
         """
         attributes = {}
         for attribute_name in self.handle[self.group].attrs.keys():
-            attributes[_convert_snake_to_camel(attribute_name)] = attribute_name
+            attributes[_convert_camel_to_snake(attribute_name)] = attribute_name
         self.group_attributes = attributes
 
         return
@@ -989,7 +989,7 @@ class SWIFTSnapshotMetadata(SWIFTMetadata):
 
         for key, data in zip(available_keys, available_data):
             matched = compiled.match(key)
-            snake_case = _convert_snake_to_camel(key)
+            snake_case = _convert_camel_to_snake(key)
 
             if matched:
                 x = matched.group(1)
