@@ -134,8 +134,9 @@ def swift_cosmology_to_astropy(cosmo: dict, units: "SWIFTUnits") -> "Cosmology":
         Tcmb0 = cosmo["T_CMB_0 [K]"][0]
         assert Tcmb0 != 0
     except (IndexError, KeyError, AttributeError, AssertionError):
-        # expressions taken directly from astropy, since they do no longer
-        # allow access to these attributes (since version 5.1+)
+        # Snapshots from before SWIFT v0.9.0 (Oct 2020) do not store
+        # T_CMB_0, so we derive it from Omega_r. The constants are
+        # recomputed here because astropy does not expose them publicly.
         critdens_const = (3.0 / (8.0 * np.pi * const.G)).cgs.value
         a_B_c2 = (4.0 * const.sigma_sb / const.c**3).cgs.value
 
