@@ -25,6 +25,7 @@ import re
 import warnings
 
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from typing import Callable, TYPE_CHECKING
 
@@ -387,34 +388,14 @@ class SWIFTMetadata(HandleProvider, ABC):
 
         return
 
-    def extract_cosmology(self) -> None:
-        """
-        Create an astropy.cosmology object from the internal cosmology system.
-
-        This will be available as ``self.cosmology``. If :mod:`astropy` is not
-        installed, or the cosmology cannot be represented by :mod:`astropy`, the
-        error is stored and raised when ``self.cosmology`` is accessed, so that the
-        rest of the file can still be used.
-        """
-        if self.cosmology_raw is not None:
-            cosmo = self.cosmology_raw
-        else:
-            cosmo = {"Cosmological run": 0}
-
-        self._cosmology = None
-        self._cosmology_error = None
-        if cosmo.get("Cosmological run", 0):
-            try:
-                self._cosmology = swift_cosmology_to_astropy(cosmo, units=self.units)
-            except UnavailableCosmologyError as e:
-                self._cosmology_error = e
-
-        return
-
-    @property
+    @cached_property
     def cosmology(self) -> "Cosmology | None":
         """
         The :mod:`astropy` cosmology object describing this simulation.
+
+        This is created from ``cosmology_raw`` the first time it is accessed, so
+        that a cosmology that :mod:`astropy` cannot represent does not stop the
+        rest of the file from being used.
 
         Returns
         -------
@@ -428,15 +409,24 @@ class SWIFTMetadata(HandleProvider, ABC):
             If :mod:`astropy` is not installed, or the simulation's cosmology
             cannot be represented by :mod:`astropy`.
         """
-        if self._cosmology_error is not None:
+        if self.cosmology_raw is not None:
+            cosmo = self.cosmology_raw
+        else:
+            cosmo = {"Cosmological run": 0}
+
+        if not cosmo.get("Cosmological run", 0):
+            return None
+
+        try:
+            return swift_cosmology_to_astropy(cosmo, units=self.units)
+        except UnavailableCosmologyError as e:
             raise UnavailableCosmologyError(
-                f"{self._cosmology_error} The metadata.cosmology object is "
+                f"{e} The metadata.cosmology object is "
                 "therefore unavailable. "
                 "Particle data and comoving/physical conversions are unaffected. "
                 "The raw SWIFT cosmology parameters are available in "
                 "metadata.cosmology_raw."
-            ) from self._cosmology_error
-        return self._cosmology
+            ) from e
 
     @property
     @abstractmethod
@@ -956,7 +946,6 @@ class SWIFTSnapshotMetadata(SWIFTMetadata):
         self.postprocess_header()
 
         self.load_groups()
-        self.extract_cosmology()
 
         self._close_handle_if_manager()
 
@@ -1549,7 +1538,6 @@ class SWIFTFOFMetadata(SWIFTMetadata):
         self.postprocess_header()
 
         self.load_groups()
-        self.extract_cosmology()
 
         self._close_handle_if_manager()
 
@@ -1632,7 +1620,6 @@ class SWIFTSOAPMetadata(SWIFTMetadata):
         self.unpack_subhalo_number()
 
         self.load_groups()
-        self.extract_cosmology()
 
         self._close_handle_if_manager()
 

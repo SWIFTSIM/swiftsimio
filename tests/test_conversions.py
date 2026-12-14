@@ -88,7 +88,6 @@ def test_unsupported_cosmology_lazy_error(cosmological_volume_only_single, unsup
 
     data = load(cosmological_volume_only_single)
     data.metadata.cosmology_raw.update(unsupported)
-    data.metadata.extract_cosmology()
 
     with pytest.raises(UnavailableCosmologyError, match="cosmology_raw"):
         data.metadata.cosmology
@@ -105,7 +104,6 @@ def test_no_astropy_lazy_error(cosmological_volume_only_single, monkeypatch):
     """
     data = load(cosmological_volume_only_single)
     monkeypatch.setattr(swiftsimio.conversions, "ASTROPY_AVAILABLE", False)
-    data.metadata.extract_cosmology()
 
     with pytest.raises(UnavailableCosmologyError, match="astropy is not installed"):
         data.metadata.cosmology
