@@ -12,7 +12,10 @@ import h5py
 import unyt
 from unyt.array import _iterable
 
-from swiftsimio.conversions import swift_cosmology_to_astropy
+from swiftsimio.conversions import (
+    swift_cosmology_to_astropy,
+    UnavailableCosmologyError,
+)
 from swiftsimio import metadata
 from swiftsimio.objects import cosmo_array, cosmo_quantity, cosmo_factor, _AHelper
 from swiftsimio._handle_provider import HandleProvider
@@ -22,11 +25,15 @@ import re
 import warnings
 
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
-from typing import Callable
+from typing import Callable, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from astropy.cosmology import Cosmology
 
 
-def _convert_snake_to_camel(name: str) -> str:
+def _convert_camel_to_snake(name: str) -> str:
     """
     Place underscore between words and make all lower case.
 
@@ -381,23 +388,45 @@ class SWIFTMetadata(HandleProvider, ABC):
 
         return
 
-    def extract_cosmology(self) -> None:
+    @cached_property
+    def cosmology(self) -> "Cosmology | None":
         """
-        Create an astropy.cosmology object from the internal cosmology system.
+        The :mod:`astropy` cosmology object describing this simulation.
 
-        This will be saved as ``self.cosmology``.
+        This is created from ``cosmology_raw`` the first time it is accessed, so
+        that a cosmology that :mod:`astropy` cannot represent does not stop the
+        rest of the file from being used.
+
+        Returns
+        -------
+        Cosmology | None
+            An ``astropy.cosmology.w0waCDM`` instance, or ``None`` for
+            non-cosmological runs.
+
+        Raises
+        ------
+        UnavailableCosmologyError
+            If :mod:`astropy` is not installed, or the simulation's cosmology
+            cannot be represented by :mod:`astropy`.
         """
         if self.cosmology_raw is not None:
             cosmo = self.cosmology_raw
         else:
             cosmo = {"Cosmological run": 0}
 
-        if cosmo.get("Cosmological run", 0):
-            self.cosmology = swift_cosmology_to_astropy(cosmo, units=self.units)
-        else:
-            self.cosmology = None
+        if not cosmo.get("Cosmological run", 0):
+            return None
 
-        return
+        try:
+            return swift_cosmology_to_astropy(cosmo, units=self.units)
+        except UnavailableCosmologyError as e:
+            raise UnavailableCosmologyError(
+                f"{e} The metadata.cosmology object is "
+                "therefore unavailable. "
+                "Particle data and comoving/physical conversions are unaffected. "
+                "The raw SWIFT cosmology parameters are available in "
+                "metadata.cosmology_raw."
+            ) from e
 
     @property
     @abstractmethod
@@ -700,7 +729,7 @@ class SWIFTGroupMetadata(HandleProvider):
             # Skip fields which are groups themselves
             if f"{self.group}/{item}" not in self.metadata.present_groups:
                 self.field_paths.append(f"{self.group}/{item}")
-                self.field_names.append(_convert_snake_to_camel(item))
+                self.field_names.append(_convert_camel_to_snake(item))
 
         return
 
@@ -767,7 +796,7 @@ class SWIFTGroupMetadata(HandleProvider):
         """
         attributes = {}
         for attribute_name in self.handle[self.group].attrs.keys():
-            attributes[_convert_snake_to_camel(attribute_name)] = attribute_name
+            attributes[_convert_camel_to_snake(attribute_name)] = attribute_name
         self.group_attributes = attributes
 
         return
@@ -917,7 +946,6 @@ class SWIFTSnapshotMetadata(SWIFTMetadata):
         self.postprocess_header()
 
         self.load_groups()
-        self.extract_cosmology()
 
         self._close_handle_if_manager()
 
@@ -950,7 +978,7 @@ class SWIFTSnapshotMetadata(SWIFTMetadata):
 
         for key, data in zip(available_keys, available_data):
             matched = compiled.match(key)
-            snake_case = _convert_snake_to_camel(key)
+            snake_case = _convert_camel_to_snake(key)
 
             if matched:
                 x = matched.group(1)
@@ -1510,7 +1538,6 @@ class SWIFTFOFMetadata(SWIFTMetadata):
         self.postprocess_header()
 
         self.load_groups()
-        self.extract_cosmology()
 
         self._close_handle_if_manager()
 
@@ -1593,7 +1620,6 @@ class SWIFTSOAPMetadata(SWIFTMetadata):
         self.unpack_subhalo_number()
 
         self.load_groups()
-        self.extract_cosmology()
 
         self._close_handle_if_manager()
 
