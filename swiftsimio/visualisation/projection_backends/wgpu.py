@@ -134,7 +134,6 @@ def scatter(
     mapping or weighted-mean division. ``parallel=True`` uses the same GPU
     implementation.
     """
-
     image = np.zeros((res, res), dtype=np.float32)
 
     if not len(x) or not np.any(m):

@@ -146,11 +146,20 @@ def test_particle_batches(wgpu_device, monkeypatch, limit):
 def test_unresolved_and_repeat():
     """Check unresolved kernel weights and clear the output between calls."""
     for res in (32, 65):
-        image = scatter(np.array([0.3]), np.array([0.7]), np.array([3.0]), np.array([0.0]), res)
+        image = scatter(
+            np.array([0.3]), np.array([0.7]), np.array([3.0]), np.array([0.0]), res
+        )
         assert np.isfinite(image).all()
         assert image.sum() / res**2 == pytest.approx(3.0, rel=0.05)
         np.testing.assert_array_equal(
-            scatter(np.array([0.3]), np.array([0.7]), np.array([-3.0]), np.array([1e-12]), res), -image
+            scatter(
+                np.array([0.3]),
+                np.array([0.7]),
+                np.array([-3.0]),
+                np.array([1e-12]),
+                res,
+            ),
+            -image,
         )
 
 
