@@ -2,7 +2,7 @@
 
 import os
 import warnings
-import subprocess
+import requests
 import itertools
 import pytest
 from pytest import TempPathFactory
@@ -83,11 +83,15 @@ def _download(filename: str) -> bool:
         return True
 
     partial_location = f"{file_location}.part"
-    ret = subprocess.call(
-        ["wget", f"{webstorage_location}{filename}", "-O", partial_location]
-    )
-
-    if ret != 0:
+    try:
+        with requests.get(
+            f"{webstorage_location}{filename}", stream=True, timeout=60
+        ) as response:
+            response.raise_for_status()
+            with open(partial_location, "wb") as handle:
+                for chunk in response.iter_content(chunk_size=2**20):  # 1 MB
+                    handle.write(chunk)
+    except (requests.RequestException, OSError):
         # It may have written an empty or partial file, kill it.
         if os.path.exists(partial_location):
             os.remove(partial_location)

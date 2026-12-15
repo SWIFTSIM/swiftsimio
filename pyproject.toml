@@ -59,6 +59,7 @@ swiftsnap = "swiftsimio.swiftsnap:swiftsnap"
 dev = [
     "pytest",
     "pytest-xdist",
+    "requests",
     "ruff",
     "numpydoc",
     "matplotlib",
