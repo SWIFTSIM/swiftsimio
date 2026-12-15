@@ -13,8 +13,8 @@ Notes
 The tree is balanced (each node splits its particles in half at the median of
 its widest axis), so it is stored implicitly: node ``i`` has children
 ``2i + 1`` and ``2i + 2``, and every node is a contiguous range of the permuted
-particles. The coordinates are copied in tree order (one array per axis), so
-that the loops over the particles of a leaf read memory in order.
+particles. The positions are not copied: the particles of a leaf are read from
+the input array through the permutation.
 
 The searches go down the tree nearer child first, skipping nodes whose bounding
 box is no nearer than the k-th (or nearest) particle found so far.
@@ -102,7 +102,8 @@ def _wrap(points: NDArray[np.floating], period: NDArray[np.float64]) -> NDArray:
     """
     Wrap points into the box along its periodic axes.
 
-    The points are only copied if some are outside the box.
+    The points are only copied if some are outside the box, or if they are not
+    a C-contiguous float64 array.
 
     Parameters
     ----------
@@ -116,11 +117,12 @@ def _wrap(points: NDArray[np.floating], period: NDArray[np.float64]) -> NDArray:
     NDArray
         The wrapped points, as float64.
     """
-    points = np.asarray(points, dtype=np.float64)
+    given = points
+    points = np.ascontiguousarray(points, dtype=np.float64)
     for d in range(3):
         x = points[:, d]
         if period[d] < FREE_AXIS and (x.min() < 0.0 or x.max() >= period[d]):
-            if not points.flags.owndata:
+            if np.shares_memory(points, given):
                 points = points.copy()
             points[:, d] %= period[d]
             # x % L rounds up to L for tiny negative x
@@ -152,7 +154,7 @@ def _periods(boxsize: float | NDArray[np.floating] | None) -> NDArray[np.float64
 @njit(cache=True)
 def _split(
     pos: NDArray[np.float64],
-    perm: NDArray[np.int64],
+    perm: NDArray[np.int32 | np.int64],
     lo: NDArray[np.int64],
     hi: NDArray[np.int64],
     node: int,
@@ -168,7 +170,7 @@ def _split(
     ----------
     pos : NDArray[np.float64]
         Particle positions, shape ``(N, 3)``.
-    perm : NDArray[np.int64]
+    perm : NDArray[np.int32 | np.int64]
         Particle indices in tree order, reordered in place.
     lo : NDArray[np.int64]
         First particle of each node.
@@ -219,12 +221,11 @@ def _build_subtrees(
     w: int,
     n_workers: int,
     pos: NDArray[np.float64],
-    perm: NDArray[np.int64],
+    perm: NDArray[np.int32 | np.int64],
     lo: NDArray[np.int64],
     hi: NDArray[np.int64],
     top: int,
     depth: int,
-    xyz: NDArray[np.float64],
     bmin: NDArray[np.float64],
     bmax: NDArray[np.float64],
 ) -> None:
@@ -232,8 +233,8 @@ def _build_subtrees(
     Build one worker's subtrees: those below level ``top`` of the tree.
 
     Worker ``w`` takes the nodes of level ``top`` numbered ``w``,
-    ``w + n_workers``, ..., splits every node below them, and then copies the
-    coordinates of their particles in tree order and finds their leaves' boxes.
+    ``w + n_workers``, ..., splits every node below them, and then finds their
+    leaves' boxes.
 
     Parameters
     ----------
@@ -243,7 +244,7 @@ def _build_subtrees(
         Number of workers.
     pos : NDArray[np.float64]
         Particle positions, shape ``(N, 3)``.
-    perm : NDArray[np.int64]
+    perm : NDArray[np.int32 | np.int64]
         Particle indices in tree order, reordered in place.
     lo : NDArray[np.int64]
         First particle of each node.
@@ -253,9 +254,6 @@ def _build_subtrees(
         The level of the roots of the subtrees.
     depth : int
         Depth of the tree.
-    xyz : NDArray[np.float64]
-        The coordinates in tree order, one row per axis, shape ``(3, N)``,
-        written for these subtrees.
     bmin : NDArray[np.float64]
         Lower corners of the nodes' boxes, written for these subtrees' leaves.
     bmax : NDArray[np.float64]
@@ -275,7 +273,6 @@ def _build_subtrees(
                     bmax[node, d] = -np.inf
                     for j in range(lo[node], hi[node]):
                         x = pos[perm[j], d]
-                        xyz[d, j] = x
                         bmin[node, d] = min(bmin[node, d], x)
                         bmax[node, d] = max(bmax[node, d], x)
 
@@ -319,9 +316,9 @@ def _build(pos: NDArray[np.float64], pool: ThreadPoolExecutor) -> tuple:
     Returns
     -------
     tuple
-        The depth of the tree, the particle indices in tree order, the ranges
-        ``lo`` and ``hi`` and the bounding boxes ``bmin`` and ``bmax`` of the
-        nodes, and the x, y and z coordinates in tree order.
+        The depth of the tree, the particle indices in tree order, and the
+        ranges ``lo`` and ``hi`` and the bounding boxes ``bmin`` and ``bmax`` of
+        the nodes.
     """
     n = pos.shape[0]
     depth = 0
@@ -337,19 +334,19 @@ def _build(pos: NDArray[np.float64], pool: ThreadPoolExecutor) -> tuple:
         lo[2 * parent + 2] = mid
         lo[2 * parent + 1] = lo[parent]
         hi[2 * parent + 2] = hi[parent]
-    perm = np.arange(n)
+    # 32-bit indices take half the memory
+    perm = np.arange(n, dtype=np.int32 if n < 2**31 else np.int64)
     n_threads = _thread_count(n, BUILD_PER_THREAD)
     top = min(depth, int(np.ceil(np.log2(n_threads))))
     for node in range(2**top - 1):
         _split(pos, perm, lo, hi, node)
-    xyz = np.empty((3, n))
     bmin = np.empty((lo.size, 3))
     bmax = np.empty((lo.size, 3))
     _in_threads(
-        pool, _build_subtrees, n_threads, pos, perm, lo, hi, top, depth, xyz, bmin, bmax
+        pool, _build_subtrees, n_threads, pos, perm, lo, hi, top, depth, bmin, bmax
     )
     _parent_boxes(bmin, bmax, depth)
-    return depth, perm, lo, hi, bmin, bmax, xyz[0], xyz[1], xyz[2]
+    return depth, perm, lo, hi, bmin, bmax
 
 
 @njit(cache=True)
@@ -469,8 +466,8 @@ def _search(
     k : int
         Number of neighbours to find.
     tree : tuple
-        The depth, ``lo``, ``hi``, ``bmin``, ``bmax``, and the coordinates
-        ``xs``, ``ys``, ``zs`` in tree order (see ``_build``).
+        The depth, ``lo``, ``hi``, ``bmin`` and ``bmax`` (see ``_build``), the
+        particle positions, and the particle indices in tree order.
     period : NDArray[np.float64]
         Period of each axis.
     heap : NDArray[np.float64]
@@ -484,7 +481,7 @@ def _search(
     leaf_d2 : NDArray[np.float64]
         Workspace for the squared distances in a leaf (``LEAF_SIZE`` elements).
     """
-    depth, lo, hi, bmin, bmax, xs, ys, zs = tree
+    depth, lo, hi, bmin, bmax, pos, perm = tree
     first_leaf = (1 << depth) - 1
     for i in range(k):
         heap[i] = np.inf
@@ -504,10 +501,10 @@ def _search(
             n = hi[node] - lo[node]
             nearest = np.inf
             for i in range(n):
-                j = lo[node] + i
-                dx = _separation(xs[j] - q[0], period, 0)
-                dy = _separation(ys[j] - q[1], period, 1)
-                dz = _separation(zs[j] - q[2], period, 2)
+                j = perm[lo[node] + i]
+                dx = _separation(pos[j, 0] - q[0], period, 0)
+                dy = _separation(pos[j, 1] - q[1], period, 1)
+                dz = _separation(pos[j, 2] - q[2], period, 2)
                 leaf_d2[i] = dx * dx + dy * dy + dz * dz
                 nearest = min(nearest, leaf_d2[i])
             if nearest >= heap[0]:
@@ -549,7 +546,6 @@ def _k_nearest_worker(
     n_workers: int,
     k: int,
     tree: tuple,
-    perm: NDArray[np.int64],
     period: NDArray[np.float64],
     out: NDArray[np.float64],
 ) -> None:
@@ -569,24 +565,23 @@ def _k_nearest_worker(
         The neighbour to find.
     tree : tuple
         The tree (see ``_search``).
-    perm : NDArray[np.int64]
-        Particle indices in tree order.
     period : NDArray[np.float64]
         Period of each axis.
     out : NDArray[np.float64]
         The k-th nearest distances, written for this worker's particles.
     """
-    depth, xs, ys, zs = tree[0], tree[5], tree[6], tree[7]
+    depth, pos, perm = tree[0], tree[5], tree[6]
     heap = np.empty(k)
     which = np.empty(k, dtype=np.int64)
     stack = np.empty(2 * depth + 4, dtype=np.int64)
     stack_d2 = np.empty(2 * depth + 4)
     leaf_d2 = np.empty(LEAF_SIZE)
-    for start in range(w * CHUNK, xs.size, n_workers * CHUNK):
-        for j in range(start, min(start + CHUNK, xs.size)):
-            q = (xs[j], ys[j], zs[j])
+    for start in range(w * CHUNK, perm.size, n_workers * CHUNK):
+        for j in range(start, min(start + CHUNK, perm.size)):
+            p = perm[j]
+            q = (pos[p, 0], pos[p, 1], pos[p, 2])
             _search(q, k, tree, period, heap, which, stack, stack_d2, leaf_d2)
-            out[perm[j]] = np.sqrt(heap[0])
+            out[p] = np.sqrt(heap[0])
 
 
 @njit(cache=True, nogil=True)
@@ -595,7 +590,6 @@ def _nearest_worker(
     n_workers: int,
     queries: NDArray[np.float64],
     tree: tuple,
-    perm: NDArray[np.int64],
     period: NDArray[np.float64],
     out: NDArray[np.int64],
 ) -> None:
@@ -615,8 +609,6 @@ def _nearest_worker(
         The points, shape ``(M, 3)``.
     tree : tuple
         The tree (see ``_search``).
-    perm : NDArray[np.int64]
-        Particle indices in tree order.
     period : NDArray[np.float64]
         Period of each axis.
     out : NDArray[np.int64]
@@ -633,7 +625,7 @@ def _nearest_worker(
         for i in range(start, min(start + CHUNK, m)):
             q = (queries[i, 0], queries[i, 1], queries[i, 2])
             _search(q, 1, tree, period, heap, which, stack, stack_d2, leaf_d2)
-            out[i] = perm[which[0]]
+            out[i] = tree[6][which[0]]
 
 
 def k_nearest_distances(
@@ -673,10 +665,11 @@ def k_nearest_distances(
     period = _periods(boxsize)
     out = np.empty(n)
     with ThreadPoolExecutor(get_num_threads()) as pool:
-        depth, perm, *tree = _build(_wrap(positions, period), pool)
-        tree = (depth, *tree)
+        pos = _wrap(positions, period)
+        depth, perm, lo, hi, bmin, bmax = _build(pos, pool)
+        tree = (depth, lo, hi, bmin, bmax, pos, perm)
         n_threads = _thread_count(n, SEARCH_PER_THREAD)
-        _in_threads(pool, _k_nearest_worker, n_threads, k, tree, perm, period, out)
+        _in_threads(pool, _k_nearest_worker, n_threads, k, tree, period, out)
     return out
 
 
@@ -714,8 +707,9 @@ def nearest_particles(
     queries = _wrap(np.reshape(queries, (-1, 3)), period)
     out = np.empty(len(queries), dtype=np.int64)
     with ThreadPoolExecutor(get_num_threads()) as pool:
-        depth, perm, *tree = _build(_wrap(positions, period), pool)
-        tree = (depth, *tree)
+        pos = _wrap(positions, period)
+        depth, perm, lo, hi, bmin, bmax = _build(pos, pool)
+        tree = (depth, lo, hi, bmin, bmax, pos, perm)
         n_threads = _thread_count(len(queries), SEARCH_PER_THREAD)
-        _in_threads(pool, _nearest_worker, n_threads, queries, tree, perm, period, out)
+        _in_threads(pool, _nearest_worker, n_threads, queries, tree, period, out)
     return out

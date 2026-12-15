@@ -253,3 +253,31 @@ def test_nearest_particles_no_particles():
     """Check that searching no particles is an error."""
     with pytest.raises(ValueError):
         nearest_particles(np.zeros((0, 3)), _pixels(4, 0.5))
+
+
+@pytest.mark.parametrize(
+    "convert",
+    [
+        lambda x: x.astype(np.float32),
+        lambda x: np.asfortranarray(x),
+        lambda x: np.repeat(x, 2, axis=0)[::2],
+    ],
+    ids=["float32", "fortran_order", "strided"],
+)
+def test_k_nearest_distances_input_layouts(convert):
+    """Check that inputs that are not C-contiguous float64 arrays are accepted."""
+    positions = convert(_clumpy_particles(3000, 10.0))
+    distances = k_nearest_distances(positions, 8, boxsize=10.0)
+    expected = _scipy_distances(np.array(positions, dtype=np.float64), 8, 10.0)
+    assert np.allclose(distances, expected, rtol=0, atol=DISTANCE_ATOL * 10.0)
+
+
+def test_input_positions_unchanged():
+    """Check that positions outside of the box are not wrapped in place."""
+    positions = _clumpy_particles(3000, 10.0) - 5.0
+    queries = positions[:100] + 20.0
+    original, original_queries = positions.copy(), queries.copy()
+    k_nearest_distances(positions, 8, boxsize=10.0)
+    nearest_particles(positions, queries, boxsize=10.0)
+    assert np.array_equal(positions, original)
+    assert np.array_equal(queries, original_queries)
