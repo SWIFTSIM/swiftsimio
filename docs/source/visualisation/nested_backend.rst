@@ -52,7 +52,7 @@ extra keyword arguments are forwarded to the backend:
        parallel=True,
        backend="nested",
        ntarget=6,  # target kernel support radius, in cells, at each level
-       nlevels=4,  # number of coarsening levels (requires resolution % 2**nlevels == 0)
+       nlevels=4,  # number of coarsening levels
    )
 
    grid = render_gas(
@@ -90,8 +90,9 @@ by the other backends). The particle is then assigned to hierarchy level
 
    L = \mathrm{clip}\!\left(\left\lceil \log_2 \frac{N_\mathrm{cells}}{n_\mathrm{target}} \right\rceil,\; 0,\; L_\mathrm{max}\right)
 
-Level 0 is the finest grid (resolution ``res``); level :math:`L` uses a grid
-of resolution :math:`r / 2^L`. At its assigned level every kernel has a
+Level 0 is the finest grid (resolution ``res``); each further level has half
+the cells of the one before, rounded up, so level :math:`L` has about
+:math:`r / 2^L` cells. At its assigned level every kernel has a
 support radius of between ``ntarget / 2`` and ``ntarget`` cells (smaller on
 level 0, and possibly larger on the coarsest level). Particles with zero mass or a
 negative smoothing length are skipped.
@@ -131,7 +132,10 @@ coarse grid is upsampled by a factor of two (bilinearly in 2D, trilinearly in
    fine index 2i   draws 3/4 from coarse[i] and 1/4 from coarse[i-1]
    fine index 2i+1 draws 3/4 from coarse[i] and 1/4 from coarse[i+1]
 
-applied independently along each axis. Only the bounding box of cells that
+applied independently along each axis. Levels need not differ by exactly a
+factor of two, so the stencil is generalised to any pair of grid sizes as
+described under "Resolution" below; for levels that do differ by a factor of two
+it gives the weights above. Only the bounding box of cells that
 actually received a contribution is upsampled at each level, so the collapse
 cost scales approximately with the number of particles rather than the grid
 size.
@@ -162,14 +166,16 @@ changes their normalised positions in the last few bits of float64, and a
 particle very close to a cell boundary can land in a different cell. This
 affects a small fraction (a few percent) of cells.
 
-Resolution constraint
----------------------
+Resolution
+----------
 
-Because each level coarsens by exactly a factor of two, ``resolution`` must
-be divisible by :math:`2^{\text{nlevels}}`. With the default ``nlevels=4``
-this requires a multiple of 16 (e.g. 256, 512, 1024, 2048). An incompatible
-combination raises a ``ValueError`` suggesting the nearest valid resolutions
-and the largest ``nlevels`` that works with the requested one.
+Any resolution can be used. Each level has half the cells of the next finer
+one, rounded up, and a coarse level is interpolated onto the next finer one by
+spreading the mass of each coarse cell over a tent one coarse cell wide on
+either side of its centre (reflected at the edges of the grid) and averaging it
+over the fine cells. This keeps the mass of every coarse cell and never creates
+negative values. For levels that differ by exactly a factor of two it is the
+bilinear (2D) or trilinear (3D) interpolation above.
 
 Memory usage
 ------------
@@ -214,7 +220,6 @@ Prefer a standard backend when:
 * All particles have similar smoothing lengths.
 * You need exact per-cell agreement with the reference kernel, or (for
   projections) converged results at low resolution (``subsampled``).
-* The resolution cannot be made divisible by ``2**nlevels``.
 * Memory per thread is a constraint and the thread count is high.
 
 Choosing ``ntarget`` and ``nlevels``
@@ -229,8 +234,7 @@ speed/accuracy trade-off.
 
 ``nlevels`` sets the depth of the hierarchy. More levels let very large
 kernels be placed on very coarse grids, giving bigger speedups for extremely
-diffuse particles, at the cost of a stricter divisibility requirement on
-``resolution``. The default of ``4`` is enough for most smoothing-length
+diffuse particles. The default of ``4`` is enough for most smoothing-length
 distributions.
 
 .. code-block:: python
@@ -239,8 +243,7 @@ distributions.
    accurate = project_gas(data, resolution=2048, backend="nested", ntarget=10)
 
    # Maximum speed: deeper hierarchy, smaller ntarget.
-   # Requires resolution divisible by 2**5 = 32.
-   quick = render_gas(data, resolution=512, backend="nested", ntarget=4, nlevels=5)
+   quick = render_gas(data, resolution=500, backend="nested", ntarget=4, nlevels=5)
 
 Lower-level API
 ---------------

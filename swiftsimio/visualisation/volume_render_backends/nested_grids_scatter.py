@@ -2,8 +2,8 @@
 Nested multi-resolution volume render backend for SPH data.
 
 Particles whose smoothing kernels span many voxels at the target resolution
-are scattered onto successively coarser sub-grids and then trilinearly
-upsampled back to the target resolution.  This bounds the per-particle work
+are scattered onto successively coarser sub-grids and then interpolated back to
+the target resolution, conserving their mass.  This bounds the per-particle work
 regardless of smoothing length, giving large speedups for simulations with
 wide kernel-size distributions (e.g. zoom-in runs or IGM particles).
 
@@ -20,15 +20,15 @@ Algorithm:
 
        L = clip(ceil(log2(support_cells / ntarget)), 0, nlevels)
 
-   Level 0 is the finest grid (``res``); level ``L`` uses a grid of size
-   ``res // 2**L``.  At their assigned level every kernel has a support
+   Level 0 is the finest grid (``res``); each further level has half the
+   cells of the one before, rounded up.  At their assigned level every kernel has a support
    radius of at most ``ntarget`` cells, bounding the number of voxels visited
    per particle.
 
 3. Scatter each level's particles onto their coarse grid.
 
-4. Collapse the hierarchy coarse-to-fine: trilinearly upsample each coarse
-   grid and accumulate it into the next finer grid.
+4. Collapse the hierarchy coarse-to-fine: interpolate each coarse grid onto
+   the next finer grid and accumulate it there.
 
 5. Return the finest grid.
 
@@ -37,9 +37,11 @@ The algorithm follows a novel Sparse Multi-Scale Grid algorithm
 to place particles on a grid using an Adaptive Mesh Refinement (AMR)
 approach.
 
-Resolution constraints: ``res`` must be even and divisible by ``2**nlevels``
-so that each level has an integer grid size.  With the default ``nlevels=4``
-this requires ``res`` to be a multiple of 16.
+Any resolution can be used. Between two levels, the mass of each coarse cell
+is spread over a tent one coarse cell wide on either side of its centre and
+averaged over the fine cells, which works for any pair of grid sizes, keeps the
+mass of every coarse cell and never creates negative values. For levels that
+differ by exactly a factor of two this is trilinear interpolation.
 """
 
 from math import ceil, floor, sqrt
@@ -51,7 +53,10 @@ from numba import get_num_threads, njit, prange
 
 from swiftsimio.visualisation.nested_grids import (
     assign_levels,
+    fine_range,
     prepare_particle_arrays,
+    remap_table,
+    remap_value,
     validate_hierarchy,
 )
 from swiftsimio.visualisation.slice_backends.sph import (
@@ -487,17 +492,17 @@ def _collapse_serial_flat(
     bounds_max: NDArray[np.int32],
 ) -> None:
     """
-    Trilinearly upsample each coarse level and accumulate into the next finer one.
+    Remap each coarse level onto the next finer one and add it there.
 
-    Works coarse-to-fine (highest level first) so each upsampled contribution
+    Works coarse-to-fine (highest level first) so each remapped contribution
     is ready before it is needed by the next collapse step.  Only the
     bounding box of occupied coarse cells is visited, keeping the work
     proportional to the number of particles rather than the grid volume.
 
-    The trilinear weights follow the stencil used by scatter.py:
-    an even fine cell at index ``2i`` draws 3/4 from coarse cell ``i`` and
-    1/4 from coarse cell ``i-1``; an odd fine cell at ``2i+1`` draws 3/4
-    from ``i`` and 1/4 from ``i+1``.
+    The remap (see :func:`~swiftsimio.visualisation.nested_grids.remap_table`) is applied along x, then y, then z, one
+    fine x-plane at a time, so it works for any pair of grid sizes. It keeps the
+    mass of every coarse cell, never creates negative values, and for grids that
+    differ by exactly a factor of two it is trilinear interpolation.
 
     Parameters
     ----------
@@ -525,138 +530,61 @@ def _collapse_serial_flat(
 
         coarse_res = level_resolutions[level]
         fine_res = level_resolutions[level - 1]
-        coarse_max = coarse_res - 1
-        coarse_plane = coarse_res * coarse_res
-        fine_plane = fine_res * fine_res
-        source_offset = level_offsets[level] - finest_cells
-
+        start = level_offsets[level] - finest_cells
+        source = coarse[start : start + coarse_res**3].reshape(
+            (coarse_res, coarse_res, coarse_res)
+        )
         if level == 1:
-            destination = finest
-            destination_offset = 0
+            destination = finest.reshape((fine_res, fine_res, fine_res))
         else:
-            destination = coarse
-            destination_offset = level_offsets[level - 1] - finest_cells
+            start = level_offsets[level - 1] - finest_cells
+            destination = coarse[start : start + fine_res**3].reshape(
+                (fine_res, fine_res, fine_res)
+            )
 
-        # One occupied coarse cell can influence fine indices 2*i-1 through
-        # 2*i+2. Restricting to this box is exact because all cells outside
-        # the tracked source box are known to be zero.
-        fine_x_start = (bounds_min[level, 0] << 1) - 1
-        fine_y_start = (bounds_min[level, 1] << 1) - 1
-        fine_z_start = (bounds_min[level, 2] << 1) - 1
-        fine_x_stop = (bounds_max[level, 0] << 1) + 3
-        fine_y_stop = (bounds_max[level, 1] << 1) + 3
-        fine_z_stop = (bounds_max[level, 2] << 1) + 3
-        if fine_x_start < 0:
-            fine_x_start = 0
-        if fine_y_start < 0:
-            fine_y_start = 0
-        if fine_z_start < 0:
-            fine_z_start = 0
-        if fine_x_stop > fine_res:
-            fine_x_stop = fine_res
-        if fine_y_stop > fine_res:
-            fine_y_stop = fine_res
-        if fine_z_stop > fine_res:
-            fine_z_stop = fine_res
+        index, weight = remap_table(coarse_res, fine_res)
+        x0, y0, z0 = bounds_min[level, 0], bounds_min[level, 1], bounds_min[level, 2]
+        x1, y1, z1 = bounds_max[level, 0], bounds_max[level, 1], bounds_max[level, 2]
+        fine_x_start, fine_x_stop = fine_range(index, weight, x0, x1)
+        fine_y_start, fine_y_stop = fine_range(index, weight, y0, y1)
+        fine_z_start, fine_z_stop = fine_range(index, weight, z0, z1)
 
-        pair_z_start = fine_z_start >> 1
-        pair_z_stop = (fine_z_stop + 1) >> 1
-
+        # Coarse cells outside the occupied box are zero, so the remap of a
+        # fine x-plane only needs the box in y and z.
+        plane = np.empty((y1 - y0 + 1, z1 - z0 + 1), dtype=np.float32)
+        row = np.empty(z1 - z0 + 1, dtype=np.float32)
         for fine_x in range(fine_x_start, fine_x_stop):
-            coarse_x0 = (fine_x - 1) >> 1
-            coarse_x1 = coarse_x0 + 1
-            weight_x1 = np.float32(0.75) if (fine_x & 1) == 0 else np.float32(0.25)
-            weight_x0 = np.float32(1.0) - weight_x1
-            if coarse_x0 < 0:
-                coarse_x0 = 0
-            if coarse_x1 > coarse_max:
-                coarse_x1 = coarse_max
-
-            x0_base = source_offset + coarse_x0 * coarse_plane
-            x1_base = source_offset + coarse_x1 * coarse_plane
-            fine_x_base = destination_offset + fine_x * fine_plane
-
+            for coarse_y in range(y0, y1 + 1):
+                for coarse_z in range(z0, z1 + 1):
+                    plane[coarse_y - y0, coarse_z - z0] = remap_value(
+                        source[x0 : x1 + 1, coarse_y, coarse_z],
+                        x0,
+                        index,
+                        weight,
+                        fine_x,
+                    )
             for fine_y in range(fine_y_start, fine_y_stop):
-                coarse_y0 = (fine_y - 1) >> 1
-                coarse_y1 = coarse_y0 + 1
-                weight_y1 = np.float32(0.75) if (fine_y & 1) == 0 else np.float32(0.25)
-                weight_y0 = np.float32(1.0) - weight_y1
-                if coarse_y0 < 0:
-                    coarse_y0 = 0
-                if coarse_y1 > coarse_max:
-                    coarse_y1 = coarse_max
-
-                base_00 = x0_base + coarse_y0 * coarse_res
-                base_01 = x0_base + coarse_y1 * coarse_res
-                base_10 = x1_base + coarse_y0 * coarse_res
-                base_11 = x1_base + coarse_y1 * coarse_res
-                output_base = fine_x_base + fine_y * fine_res
-
-                # Two adjacent fine z cells share the middle coarse sample.
-                # Bilinear xy interpolation is performed once per z-plane (left,
-                # centre, right), then the two fine z outputs are derived with two
-                # FMA-friendly operations.  This reduces multiplications vs the
-                # previous corner-by-corner approach.
-                for coarse_z in range(pair_z_start, pair_z_stop):
-                    left_z = coarse_z - 1
-                    if left_z < 0:
-                        left_z = 0
-                    right_z = coarse_z + 1
-                    if right_z > coarse_max:
-                        right_z = coarse_max
-
-                    xy_l_x0 = (
-                        weight_y0 * coarse[base_00 + left_z]
-                        + weight_y1 * coarse[base_01 + left_z]
+                for coarse_z in range(z0, z1 + 1):
+                    row[coarse_z - z0] = remap_value(
+                        plane[:, coarse_z - z0],
+                        y0,
+                        index,
+                        weight,
+                        fine_y,
                     )
-                    xy_l_x1 = (
-                        weight_y0 * coarse[base_10 + left_z]
-                        + weight_y1 * coarse[base_11 + left_z]
-                    )
-                    xy_l = weight_x0 * xy_l_x0 + weight_x1 * xy_l_x1
-
-                    xy_c_x0 = (
-                        weight_y0 * coarse[base_00 + coarse_z]
-                        + weight_y1 * coarse[base_01 + coarse_z]
-                    )
-                    xy_c_x1 = (
-                        weight_y0 * coarse[base_10 + coarse_z]
-                        + weight_y1 * coarse[base_11 + coarse_z]
-                    )
-                    xy_c = weight_x0 * xy_c_x0 + weight_x1 * xy_c_x1
-
-                    xy_r_x0 = (
-                        weight_y0 * coarse[base_00 + right_z]
-                        + weight_y1 * coarse[base_01 + right_z]
-                    )
-                    xy_r_x1 = (
-                        weight_y0 * coarse[base_10 + right_z]
-                        + weight_y1 * coarse[base_11 + right_z]
-                    )
-                    xy_r = weight_x0 * xy_r_x0 + weight_x1 * xy_r_x1
-
-                    fine_z = coarse_z << 1
-                    destination[output_base + fine_z] += xy_c + np.float32(0.25) * (
-                        xy_l - xy_c
-                    )
-                    destination[output_base + fine_z + 1] += xy_c + np.float32(0.25) * (
-                        xy_r - xy_c
+                for fine_z in range(fine_z_start, fine_z_stop):
+                    destination[fine_x, fine_y, fine_z] += remap_value(
+                        row, z0, index, weight, fine_z
                     )
 
         # Bounds are only consumed by the next collapse. Level zero is final.
         if level > 1:
-            if fine_x_start < bounds_min[level - 1, 0]:
-                bounds_min[level - 1, 0] = fine_x_start
-            if fine_y_start < bounds_min[level - 1, 1]:
-                bounds_min[level - 1, 1] = fine_y_start
-            if fine_z_start < bounds_min[level - 1, 2]:
-                bounds_min[level - 1, 2] = fine_z_start
-            if fine_x_stop - 1 > bounds_max[level - 1, 0]:
-                bounds_max[level - 1, 0] = fine_x_stop - 1
-            if fine_y_stop - 1 > bounds_max[level - 1, 1]:
-                bounds_max[level - 1, 1] = fine_y_stop - 1
-            if fine_z_stop - 1 > bounds_max[level - 1, 2]:
-                bounds_max[level - 1, 2] = fine_z_stop - 1
+            bounds_min[level - 1, 0] = min(bounds_min[level - 1, 0], fine_x_start)
+            bounds_min[level - 1, 1] = min(bounds_min[level - 1, 1], fine_y_start)
+            bounds_min[level - 1, 2] = min(bounds_min[level - 1, 2], fine_z_start)
+            bounds_max[level - 1, 0] = max(bounds_max[level - 1, 0], fine_x_stop - 1)
+            bounds_max[level - 1, 1] = max(bounds_max[level - 1, 1], fine_y_stop - 1)
+            bounds_max[level - 1, 2] = max(bounds_max[level - 1, 2], fine_z_stop - 1)
 
 
 @njit(cache=True, fastmath=True, nogil=True)
@@ -665,15 +593,16 @@ def _build_hierarchy_layout(res: int, nlevels: int) -> tuple:
     Build flattened hierarchy metadata.
 
     Computes the per-level resolution and flat-array offsets used by the scatter
-    and collapse kernels.  Each level
-    ``L`` has resolution ``res >> L``; level 0 is the finest grid.
+    and collapse kernels.  Level 0 is the finest grid, with resolution ``res``,
+    and each further level has half the cells of the one before, rounded up, so
+    ``res`` can be any positive integer.
 
     Parameters
     ----------
     res : int
         Finest-grid resolution (cells per axis).
     nlevels : int
-        Number of coarsening levels (deepest level has resolution ``res >> nlevels``).
+        Number of coarsening levels.
 
     Returns
     -------
@@ -688,8 +617,11 @@ def _build_hierarchy_layout(res: int, nlevels: int) -> tuple:
     level_offsets = np.empty(nlevels + 1, dtype=np.int64)
     total_cells = 0
 
+    level_res = res
     for level in range(nlevels + 1):
-        level_res = res >> level
+        if level > 0:
+            # Each level has half the cells of the next finer one, rounded up
+            level_res = (level_res + 1) // 2
         level_resolutions[level] = level_res
         level_offsets[level] = total_cells
         total_cells += level_res * level_res * level_res
@@ -999,7 +931,7 @@ def scatter(
 
     res : int
         The number of voxels along one axis, i.e. this returns a cube of
-        ``res * res * res``. Must be divisible by ``2**nlevels``.
+        ``res * res * res``.
 
     box_x : np.float64
         Box size in x, in the same rescaled length units as x, y and z.
@@ -1085,7 +1017,7 @@ def scatter_parallel(
 
     res : int
         The number of voxels along one axis, i.e. this returns a cube of
-        ``res * res * res``. Must be divisible by ``2**nlevels``.
+        ``res * res * res``.
 
     box_x : np.float64
         Box size in x, in the same rescaled length units as x, y and z.

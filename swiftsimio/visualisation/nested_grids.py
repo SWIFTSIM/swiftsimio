@@ -7,8 +7,9 @@ render backend
 (:mod:`swiftsimio.visualisation.volume_render_backends.nested_grids_scatter`)
 implement the Sparse Multi-Scale Grid algorithm of Benitez-Llambay (2025,
 doi:10.3847/2515-5172/addab2). This module holds the parts that do not depend
-on the number of dimensions: assigning particles to hierarchy levels and
-validating and converting the user inputs.
+on the number of dimensions: assigning particles to hierarchy levels, the
+weights that carry a coarse level onto the next finer one, and validating and
+converting the user inputs.
 """
 
 import numpy as np
@@ -80,6 +81,155 @@ def assign_levels(
     return level_index, deepest
 
 
+@njit(cache=True, fastmath=True, nogil=True)
+def tent_integral(t: float) -> float:
+    """
+    Integrate a unit tent ``max(0, 1 - |s|)`` from ``s = -1`` to ``s = t``.
+
+    Parameters
+    ----------
+    t : float
+        Upper limit of the integral.
+
+    Returns
+    -------
+    float
+        The integral, between 0 and 1.
+    """
+    if t <= -1.0:
+        return 0.0
+    if t <= 0.0:
+        return 0.5 * (t + 1.0) ** 2
+    if t <= 1.0:
+        return 1.0 - 0.5 * (1.0 - t) ** 2
+    return 1.0
+
+
+@njit(cache=True, fastmath=True, nogil=True)
+def remap_table(coarse_res: int, fine_res: int) -> tuple:
+    """
+    Tabulate the weights that remap a coarse 1D grid onto a finer one.
+
+    Both grids cover [0, 1]. The mass of each coarse cell is spread over a tent
+    one coarse cell wide on either side of its centre, reflected at the edges of
+    the grid, and each fine cell takes the average of the tents over its extent.
+    Each coarse cell therefore keeps its mass, and no weight is negative. When
+    the fine grid has exactly twice as many cells, the weights are 3/4 and 1/4,
+    as in trilinear interpolation.
+
+    Parameters
+    ----------
+    coarse_res : int
+        Number of coarse cells.
+    fine_res : int
+        Number of fine cells, at least ``coarse_res``.
+
+    Returns
+    -------
+    index : np.ndarray[int32, shape=(fine_res, 4)]
+        The coarse cells that contribute to each fine cell.
+    weight : np.ndarray[float32, shape=(fine_res, 4)]
+        Their weights: a fine cell's value is the weighted sum of these coarse
+        values.
+    """
+    index = np.zeros((fine_res, 4), dtype=np.int32)
+    weight = np.zeros((fine_res, 4), dtype=np.float32)
+    for fine in range(fine_res):
+        # Work in units of coarse cells: the fine cell is [left, right]
+        left = fine * coarse_res / fine_res
+        right = (fine + 1) * coarse_res / fine_res
+        first = int(left) - 1
+        for k in range(4):
+            coarse = min(max(first + k, 0), coarse_res - 1)
+            index[fine, k] = coarse
+            if first + k != coarse:
+                # Beyond the edge of the grid: covered by the reflections below
+                continue
+            total = 0.0
+            # The tent and its reflections in both edges of the grid
+            for centre in (
+                coarse + 0.5,
+                -(coarse + 0.5),
+                2 * coarse_res - coarse - 0.5,
+            ):
+                total += tent_integral(right - centre) - tent_integral(left - centre)
+            weight[fine, k] = total / (right - left)
+    return index, weight
+
+
+@njit(cache=True, fastmath=True, nogil=True)
+def remap_value(
+    line: NDArray[np.float32],
+    line_start: int,
+    index: NDArray[np.int32],
+    weight: NDArray[np.float32],
+    fine: int,
+) -> np.float32:
+    """
+    Compute the value of one fine cell from a line of coarse cells.
+
+    Parameters
+    ----------
+    line : np.ndarray[float32]
+        Values of the coarse cells ``line_start`` to ``line_start + line.size - 1``.
+        Cells outside this range are zero.
+    line_start : int
+        Coarse index of ``line[0]``.
+    index : np.ndarray[int32]
+        Contributing coarse cells, from :func:`remap_table`.
+    weight : np.ndarray[float32]
+        Their weights, from :func:`remap_table`.
+    fine : int
+        The fine cell.
+
+    Returns
+    -------
+    np.float32
+        The value of the fine cell.
+    """
+    total = np.float32(0.0)
+    for k in range(4):
+        position = index[fine, k] - line_start
+        if weight[fine, k] != 0.0 and 0 <= position < line.size:
+            total += weight[fine, k] * line[position]
+    return total
+
+
+@njit(cache=True, fastmath=True, nogil=True)
+def fine_range(
+    index: NDArray[np.int32], weight: NDArray[np.float32], first: int, last: int
+) -> tuple:
+    """
+    Find the fine cells that the coarse cells ``first`` to ``last`` contribute to.
+
+    Parameters
+    ----------
+    index : np.ndarray[int32]
+        Contributing coarse cells, from :func:`remap_table`.
+    weight : np.ndarray[float32]
+        Their weights, from :func:`remap_table`.
+    first : int
+        First coarse cell.
+    last : int
+        Last coarse cell.
+
+    Returns
+    -------
+    start : int
+        First fine cell.
+    stop : int
+        One past the last fine cell.
+    """
+    start = index.shape[0]
+    stop = 0
+    for fine in range(index.shape[0]):
+        for k in range(4):
+            if weight[fine, k] != 0.0 and first <= index[fine, k] <= last:
+                start = min(start, fine)
+                stop = max(stop, fine + 1)
+    return start, stop
+
+
 def validate_hierarchy(res: int, ntarget: int, nlevels: int) -> tuple:
     """
     Validate the hierarchy parameters and return them as integers.
@@ -105,8 +255,8 @@ def validate_hierarchy(res: int, ntarget: int, nlevels: int) -> tuple:
     Raises
     ------
     ValueError
-        If ``res`` is not a positive even integer divisible by ``2**nlevels``,
-        if ``nlevels`` is negative, or if ``ntarget`` is not positive.
+        If ``res`` is not a positive integer, if ``nlevels`` is negative, or if
+        ``ntarget`` is not positive.
     """
     res = int(res)
     ntarget = int(ntarget)
@@ -117,32 +267,6 @@ def validate_hierarchy(res: int, ntarget: int, nlevels: int) -> tuple:
     if nlevels < 0:
         raise ValueError(
             f"The number of hierarchy levels cannot be negative. Got nlevels={nlevels}."
-        )
-    if res % 2 != 0:
-        raise ValueError(
-            f"The nested backend requires an even pixel size because each "
-            f"hierarchy step coarsens the grid by exactly a factor of two. "
-            f"Got res={res}. Choose an even pixel size."
-        )
-    required_divisor = 1 << nlevels
-    if res % required_divisor != 0:
-        max_levels = 0
-        remaining_res = res
-        while remaining_res % 2 == 0:
-            max_levels += 1
-            remaining_res //= 2
-        lower_valid_res = (res // required_divisor) * required_divisor
-        upper_valid_res = lower_valid_res + required_divisor
-        alternatives = f"{upper_valid_res}"
-        if lower_valid_res > 0:
-            alternatives = f"{lower_valid_res} or {upper_valid_res}"
-        raise ValueError(
-            f"Pixel size res={res} is incompatible with nlevels={nlevels}. "
-            f"A hierarchy with {nlevels} coarsening levels requires the pixel "
-            f"size to be divisible by 2**{nlevels}={required_divisor}, so that "
-            f"every grid has an integer size. With res={res}, use "
-            f"nlevels<={max_levels}, or choose a pixel size divisible by "
-            f"{required_divisor}, such as {alternatives}."
         )
     if ntarget <= 0:
         raise ValueError(f"ntarget must be greater than zero. Got ntarget={ntarget}.")

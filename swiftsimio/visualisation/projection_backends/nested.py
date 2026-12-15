@@ -2,8 +2,8 @@
 Nested multi-resolution projection backend for SPH data.
 
 Particles whose smoothing kernels span many pixels at the target resolution
-are scattered onto successively coarser sub-grids and then bilinearly
-upsampled back to the target resolution.  This bounds the per-particle work
+are scattered onto successively coarser sub-grids and then interpolated back to
+the target resolution, conserving their mass.  This bounds the per-particle work
 regardless of smoothing length, giving large speedups for simulations with
 wide kernel-size distributions (e.g. zoom-in runs or IGM particles).
 
@@ -23,15 +23,15 @@ Algorithm:
 
        L = clip(ceil(log2(support_cells / ntarget)), 0, nlevels)
 
-   Level 0 is the finest grid (``res``); level ``L`` uses a grid of size
-   ``res // 2**L``.  At their assigned level every kernel has a support
+   Level 0 is the finest grid (``res``); each further level has half the
+   cells of the one before, rounded up.  At their assigned level every kernel has a support
    radius of at most ``ntarget`` cells, bounding the number of pixels visited
    per particle.
 
 3. Scatter each level's particles onto their coarse grid.
 
-4. Collapse the hierarchy coarse-to-fine: bilinearly upsample each coarse
-   grid and accumulate it into the next finer grid.
+4. Collapse the hierarchy coarse-to-fine: interpolate each coarse grid onto
+   the next finer grid and accumulate it there.
 
 5. Return the finest grid.
 
@@ -40,9 +40,11 @@ The algorithm follows a novel Sparse Multi-Scale Grid algorithm
 to place particles on a grid using an Adaptive Mesh Refinement (AMR)
 approach.
 
-Resolution constraints: ``res`` must be even and divisible by ``2**nlevels``
-so that each level has an integer grid size.  With the default ``nlevels=4``
-this requires ``res`` to be a multiple of 16.
+Any resolution can be used. Between two levels, the mass of each coarse cell
+is spread over a tent one coarse cell wide on either side of its centre and
+averaged over the fine cells, which works for any pair of grid sizes, keeps the
+mass of every coarse cell and never creates negative values. For levels that
+differ by exactly a factor of two this is bilinear interpolation.
 """
 
 from math import ceil, floor, sqrt
@@ -54,7 +56,10 @@ from numba import get_num_threads, njit, prange
 
 from swiftsimio.visualisation.nested_grids import (
     assign_levels,
+    fine_range,
     prepare_particle_arrays,
+    remap_table,
+    remap_value,
     validate_hierarchy,
 )
 from swiftsimio.visualisation.projection_backends.kernels import (
@@ -400,19 +405,19 @@ def _collapse_serial_flat(
     bounds_max: NDArray[np.int32],
 ) -> None:
     """
-    Collapse the hierarchy coarse-to-fine by bilinear upsampling.
+    Collapse the hierarchy coarse-to-fine.
 
-    Starting from the deepest occupied level, each coarse grid is bilinearly
-    upsampled by a factor of two and accumulated into the next finer grid,
-    until everything has been folded into the finest grid.  Only the bounding
-    box of occupied coarse cells (plus a one-cell halo) is visited, so the cost
-    is approximately proportional to the number of particles rather than the
-    grid area.
+    Starting from the deepest occupied level, each coarse grid is interpolated
+    onto the next finer grid and accumulated there, until everything has been
+    folded into the finest grid.  Only the bounding box of occupied coarse cells
+    is visited, so the cost is approximately proportional to the number of
+    particles rather than the grid area.
 
-    The bilinear weights follow the stencil used by the 3D nested backend:
-    an even fine cell at index ``2i`` draws 3/4 from coarse cell ``i`` and
-    1/4 from coarse cell ``i-1``; an odd fine cell at ``2i+1`` draws 3/4
-    from ``i`` and 1/4 from ``i+1``.
+    The interpolation (see :func:`~swiftsimio.visualisation.nested_grids.remap_table`)
+    is applied along x, then y, so it works for any pair of grid sizes. It keeps
+    the mass of every coarse cell, never creates negative values, and for grids
+    that differ by exactly a factor of two it is bilinear interpolation, as in
+    the 3D nested backend.
 
     Parameters
     ----------
@@ -440,92 +445,41 @@ def _collapse_serial_flat(
 
         coarse_res = level_resolutions[level]
         fine_res = level_resolutions[level - 1]
-        coarse_max = coarse_res - 1
-        source_offset = level_offsets[level] - finest_cells
-
+        start = level_offsets[level] - finest_cells
+        source = coarse[start : start + coarse_res**2].reshape((coarse_res, coarse_res))
         if level == 1:
-            destination = finest
-            destination_offset = 0
+            destination = finest.reshape((fine_res, fine_res))
         else:
-            destination = coarse
-            destination_offset = level_offsets[level - 1] - finest_cells
+            start = level_offsets[level - 1] - finest_cells
+            destination = coarse[start : start + fine_res**2].reshape(
+                (fine_res, fine_res)
+            )
 
-        # One occupied coarse cell can influence fine indices 2*i-1 through
-        # 2*i+2. Restricting to this box is exact because all cells outside
-        # the tracked source box are known to be zero.
-        fine_x_start = (bounds_min[level, 0] << 1) - 1
-        fine_y_start = (bounds_min[level, 1] << 1) - 1
-        fine_x_stop = (bounds_max[level, 0] << 1) + 3
-        fine_y_stop = (bounds_max[level, 1] << 1) + 3
-        if fine_x_start < 0:
-            fine_x_start = 0
-        if fine_y_start < 0:
-            fine_y_start = 0
-        if fine_x_stop > fine_res:
-            fine_x_stop = fine_res
-        if fine_y_stop > fine_res:
-            fine_y_stop = fine_res
+        index, weight = remap_table(coarse_res, fine_res)
+        x0, y0 = bounds_min[level, 0], bounds_min[level, 1]
+        x1, y1 = bounds_max[level, 0], bounds_max[level, 1]
+        fine_x_start, fine_x_stop = fine_range(index, weight, x0, x1)
+        fine_y_start, fine_y_stop = fine_range(index, weight, y0, y1)
 
-        pair_y_start = fine_y_start >> 1
-        pair_y_stop = (fine_y_stop + 1) >> 1
-
+        # Coarse cells outside the occupied box are zero, so the remap of a
+        # fine x-row only needs the box in y.
+        row = np.empty(y1 - y0 + 1, dtype=np.float32)
         for fine_x in range(fine_x_start, fine_x_stop):
-            coarse_x0 = (fine_x - 1) >> 1
-            coarse_x1 = coarse_x0 + 1
-            weight_x1 = np.float32(0.75) if (fine_x & 1) == 0 else np.float32(0.25)
-            weight_x0 = np.float32(1.0) - weight_x1
-            if coarse_x0 < 0:
-                coarse_x0 = 0
-            if coarse_x1 > coarse_max:
-                coarse_x1 = coarse_max
-
-            x0_base = source_offset + coarse_x0 * coarse_res
-            x1_base = source_offset + coarse_x1 * coarse_res
-            output_base = destination_offset + fine_x * fine_res
-
-            # Two adjacent fine y cells share the middle coarse sample.
-            # Linear x interpolation is performed once per coarse y (left,
-            # centre, right), then the two fine y outputs are derived with two
-            # FMA-friendly operations.
-            for coarse_y in range(pair_y_start, pair_y_stop):
-                left_y = coarse_y - 1
-                if left_y < 0:
-                    left_y = 0
-                right_y = coarse_y + 1
-                if right_y > coarse_max:
-                    right_y = coarse_max
-
-                x_l = (
-                    weight_x0 * coarse[x0_base + left_y]
-                    + weight_x1 * coarse[x1_base + left_y]
+            for coarse_y in range(y0, y1 + 1):
+                row[coarse_y - y0] = remap_value(
+                    source[x0 : x1 + 1, coarse_y], x0, index, weight, fine_x
                 )
-                x_c = (
-                    weight_x0 * coarse[x0_base + coarse_y]
-                    + weight_x1 * coarse[x1_base + coarse_y]
-                )
-                x_r = (
-                    weight_x0 * coarse[x0_base + right_y]
-                    + weight_x1 * coarse[x1_base + right_y]
-                )
-
-                fine_y = coarse_y << 1
-                destination[output_base + fine_y] += x_c + np.float32(0.25) * (
-                    x_l - x_c
-                )
-                destination[output_base + fine_y + 1] += x_c + np.float32(0.25) * (
-                    x_r - x_c
+            for fine_y in range(fine_y_start, fine_y_stop):
+                destination[fine_x, fine_y] += remap_value(
+                    row, y0, index, weight, fine_y
                 )
 
         # Bounds are only consumed by the next collapse. Level zero is final.
         if level > 1:
-            if fine_x_start < bounds_min[level - 1, 0]:
-                bounds_min[level - 1, 0] = fine_x_start
-            if fine_y_start < bounds_min[level - 1, 1]:
-                bounds_min[level - 1, 1] = fine_y_start
-            if fine_x_stop - 1 > bounds_max[level - 1, 0]:
-                bounds_max[level - 1, 0] = fine_x_stop - 1
-            if fine_y_stop - 1 > bounds_max[level - 1, 1]:
-                bounds_max[level - 1, 1] = fine_y_stop - 1
+            bounds_min[level - 1, 0] = min(bounds_min[level - 1, 0], fine_x_start)
+            bounds_min[level - 1, 1] = min(bounds_min[level - 1, 1], fine_y_start)
+            bounds_max[level - 1, 0] = max(bounds_max[level - 1, 0], fine_x_stop - 1)
+            bounds_max[level - 1, 1] = max(bounds_max[level - 1, 1], fine_y_stop - 1)
 
 
 @njit(cache=True, fastmath=True, nogil=True)
@@ -534,15 +488,16 @@ def _build_hierarchy_layout(res: int, nlevels: int) -> tuple:
     Build flattened hierarchy metadata.
 
     Computes the per-level resolution and flat-array offsets used by the scatter
-    and collapse kernels.  Each level ``L`` has resolution ``res >> L``; level 0
-    is the finest grid.
+    and collapse kernels.  Level 0 is the finest grid, with resolution ``res``,
+    and each further level has half the cells of the one before, rounded up, so
+    ``res`` can be any positive integer.
 
     Parameters
     ----------
     res : int
         Finest-grid resolution (cells per axis).
     nlevels : int
-        Number of coarsening levels (deepest level has resolution ``res >> nlevels``).
+        Number of coarsening levels.
 
     Returns
     -------
@@ -557,8 +512,11 @@ def _build_hierarchy_layout(res: int, nlevels: int) -> tuple:
     level_offsets = np.empty(nlevels + 1, dtype=np.int64)
     total_cells = 0
 
+    level_res = res
     for level in range(nlevels + 1):
-        level_res = res >> level
+        if level > 0:
+            # Each level has half the cells of the next finer one, rounded up
+            level_res = (level_res + 1) // 2
         level_resolutions[level] = level_res
         level_offsets[level] = total_cells
         total_cells += level_res * level_res
@@ -833,7 +791,7 @@ def scatter(
 
     res : int
         The number of pixels along one axis, i.e. this returns a square of
-        ``res * res``. Must be divisible by ``2**nlevels``.
+        ``res * res``.
 
     box_x : np.float64
         Box size in x, in the same rescaled length units as x and y.
@@ -898,7 +856,7 @@ def scatter_parallel(
 
     res : int
         The number of pixels along one axis, i.e. this returns a square of
-        ``res * res``. Must be divisible by ``2**nlevels``.
+        ``res * res``.
 
     box_x : np.float64
         Box size in x, in the same rescaled length units as x and y.

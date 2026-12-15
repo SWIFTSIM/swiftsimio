@@ -372,7 +372,7 @@ class TestProjection:
             # https://github.com/SWIFTSIM/swiftsimio/issues/229
             pytest.xfail("gpu backend currently broken")
 
-        pixel_resolution = 128  # the nested backend needs a multiple of 2**nlevels
+        pixel_resolution = 128
         boxsize = 1.0
 
         # set up a particle near the edge of the box that overlaps with the edge
@@ -478,16 +478,36 @@ class TestNestedProjection:
         deposited_mass = float(image.sum()) / resolution**2
         assert np.isclose(deposited_mass, float(masses.sum()), rtol=0.02)
 
-    def test_invalid_resolution(self):
-        """A resolution not divisible by 2**nlevels should raise a helpful error."""
-        with pytest.raises(ValueError, match="divisible by 2\\*\\*4=16"):
-            projection_backends["nested"](
-                x=np.array([0.5]),
-                y=np.array([0.5]),
-                m=np.array([1.0]),
-                h=np.array([0.1]),
-                res=100,
-            )
+    @pytest.mark.parametrize("resolution", [50, 61])
+    def test_any_resolution(self, resolution):
+        """Resolutions not divisible by 2**nlevels work, in serial and parallel."""
+        number_of_parts = 2000
+
+        rng = np.random.default_rng(seed=3)
+        coordinates = rng.random((2, number_of_parts)).astype(np.float64)
+        hsml = (rng.random(number_of_parts).astype(np.float32) * 0.1).clip(1e-3)
+        masses = rng.random(number_of_parts).astype(np.float32)
+        kwargs = dict(
+            x=coordinates[0],
+            y=coordinates[1],
+            m=masses,
+            h=hsml,
+            res=resolution,
+            box_x=1.0,
+            box_y=1.0,
+        )
+
+        # ntarget=2 places most particles on coarse levels
+        image = projection_backends["nested"](**kwargs, ntarget=2, nlevels=4)
+        image_par = projection_backends_parallel["nested"](
+            **kwargs, ntarget=2, nlevels=4
+        )
+
+        assert image.shape == (resolution, resolution)
+        assert (image >= 0).all()
+        assert np.isclose(image, image_par).all()
+        deposited_mass = float(image.sum()) / resolution**2
+        assert np.isclose(deposited_mass, float(masses.sum()), rtol=0.02)
 
     @pytest.mark.parametrize("parallel", [False, True])
     def test_single_cell_kernel_outside_support(self, parallel):
@@ -516,8 +536,8 @@ class TestNestedProjection:
     def test_kwargs_passed_to_backend(self, cosmological_volume_only_single_local):
         """Extra keyword arguments to project_gas should reach the backend."""
         data = load(cosmological_volume_only_single_local)
-        with pytest.raises(ValueError, match="divisible by 2\\*\\*6=64"):
-            project_gas(data, 32, backend="nested", nlevels=6)
+        with pytest.raises(ValueError, match="ntarget must be greater than zero"):
+            project_gas(data, 32, backend="nested", ntarget=0)
 
 
 class TestSlice:
@@ -986,7 +1006,7 @@ class TestVolumeRender:
     @pytest.mark.parametrize("backend", ["scatter", "nested"])
     def test_periodic_boundary_wrapping(self, backend):
         """Check that a single particle wraps properly around the periodic boundary."""
-        voxel_resolution = 16  # the nested backend needs a multiple of 2**nlevels
+        voxel_resolution = 16
         boxsize = 1.0
 
         # set up a particle near the edge of the box that overlaps with the edge
@@ -1338,6 +1358,57 @@ class TestNestedVolumeRender:
         expected[8, 8, 8] = resolution**3
         np.testing.assert_allclose(image, expected)
         np.testing.assert_allclose(image, backend_set["scatter"](**kwargs))
+
+    @pytest.mark.parametrize("resolution", [50, 61])
+    def test_any_resolution(self, resolution):
+        """Resolutions not divisible by 2**nlevels work, in serial and parallel."""
+        number_of_parts = 2000
+
+        rng = np.random.default_rng(seed=3)
+        coordinates = rng.random((3, number_of_parts)).astype(np.float64)
+        hsml = (rng.random(number_of_parts).astype(np.float32) * 0.1).clip(1e-3)
+        masses = rng.random(number_of_parts).astype(np.float32)
+        kwargs = dict(
+            x=coordinates[0],
+            y=coordinates[1],
+            z=coordinates[2],
+            m=masses,
+            h=hsml,
+            res=resolution,
+            box_x=1.0,
+            box_y=1.0,
+            box_z=1.0,
+        )
+
+        # ntarget=2 places most particles on coarse levels
+        image = volume_render_backends["nested"](**kwargs, ntarget=2, nlevels=4)
+        image_par = volume_render_backends_parallel["nested"](
+            **kwargs, ntarget=2, nlevels=4
+        )
+
+        assert image.shape == (resolution, resolution, resolution)
+        assert (image >= 0).all()
+        assert np.isclose(image, image_par).all()
+        cell_volume = (1.0 / resolution) ** 3
+        deposited_mass = float(image.sum()) * cell_volume
+        assert np.isclose(deposited_mass, float(masses.sum()), rtol=0.02)
+
+    @pytest.mark.parametrize("coarse_res,fine_res", [(16, 32), (31, 61), (7, 13)])
+    def test_remap_between_levels(self, coarse_res, fine_res):
+        """The remap between two levels keeps the mass of every coarse cell."""
+        from swiftsimio.visualisation.nested_grids import remap_table
+
+        index, weight = remap_table(coarse_res, fine_res)
+
+        assert (weight >= 0).all()
+        # The mass of each coarse cell, summed over the fine cells it is spread to
+        mass = np.zeros(coarse_res)
+        np.add.at(mass, index, weight * coarse_res / fine_res)
+        assert np.allclose(mass, 1.0, rtol=1e-6)
+        if fine_res == 2 * coarse_res:
+            # A factor of two gives the trilinear weights 3/4 and 1/4
+            interior = weight[2:-2]
+            assert set(np.unique(interior[interior > 0])) == {0.25, 0.75}
 
 
 def test_selection_render(cosmological_volume_only_single_local):
