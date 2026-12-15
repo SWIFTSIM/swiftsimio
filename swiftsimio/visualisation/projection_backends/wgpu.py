@@ -1,5 +1,6 @@
 """Project Wendland-C2 splats using WebGPU."""
 
+from contextlib import ExitStack
 from functools import lru_cache
 
 import numpy as np
@@ -119,9 +120,10 @@ def scatter(
     Requires the optional ``swiftsimio[wgpu]`` dependency and a WebGPU device
     supporting ``float32-blendable``. Availability is checked in
     ``optional_packages``; the device is created only on first use. No canvas,
-    window or event loop is needed. Deposition uses a single-channel float32
-    texture, which is read back to the CPU;
-    units and rotations are handled by the projection API.
+    window or event loop is needed. Batches sized to the device's buffer and
+    storage binding limits accumulate into a single-channel float32 texture.
+    The texture is read back to the CPU after all batches. The projection API
+    handles units and rotations.
 
     Uses the 2D Wendland-C2 kernel with support radius ``1.897367*h``. Support
     radii smaller than two pixels are broadened to two pixels, with an amplitude
@@ -151,27 +153,42 @@ def scatter(
         return image
 
     device, pipeline = _get_pipeline()
+    particle_size = 4 * np.dtype(np.float32).itemsize  # WGSL vec4<f32>
+    max_particle_bytes = min(
+        device.limits["max-buffer-size"],
+        device.limits["max-storage-buffer-binding-size"],
+    )
+    batch_size = min(len(x), max_particle_bytes // particle_size)
     radius = np.maximum(kernel_gamma * h, 2.0 / res)
     coefficients = m / radius**2
     scale = np.max(np.abs(coefficients))
-    particles = np.column_stack((x, y, radius, coefficients / scale)).astype(np.float32)
-    # Tile exactly as the CPU backends, without duplicating particle buffers.
+    particle_data = np.empty((batch_size, 4), dtype=np.float32)
+    # Use the same periodic shifts as the CPU backends.
     nx, ny = [1 if b == 0 else int(np.ceil(1 / b)) + 2 for b in (box_x, box_y)]
     params = np.zeros(8, dtype=np.float32)
     params[:4] = box_x, box_y, -int(box_x > 0), -int(box_y > 0)
-    params.view(np.uint32)[4:7] = len(x), nx, res
-    particle_buffer = device.create_buffer_with_data(
-        data=particles, usage=wgpu.BufferUsage.STORAGE
-    )
-    uniform = device.create_buffer_with_data(
-        data=params, usage=wgpu.BufferUsage.UNIFORM
-    )
-    texture = device.create_texture(
-        size=(res, res, 1),
-        format="r32float",
-        usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.COPY_SRC,
-    )
-    try:
+    counts = params.view(np.uint32)[4:7]
+    counts[1:] = nx, res
+
+    queue = device.queue
+    with ExitStack() as resources:
+        particle_buffer = device.create_buffer(
+            size=particle_data.nbytes,
+            usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
+        )
+        resources.callback(particle_buffer.destroy)
+        uniform = device.create_buffer(
+            size=params.nbytes,
+            usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST,
+        )
+        resources.callback(uniform.destroy)
+        texture = device.create_texture(
+            size=(res, res, 1),
+            format="r32float",
+            usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.COPY_SRC,
+        )
+        resources.callback(texture.destroy)
+        view = texture.create_view()
         bind = device.create_bind_group(
             layout=pipeline.get_bind_group_layout(0),
             entries=[
@@ -179,32 +196,43 @@ def scatter(
                 dict(binding=1, resource=dict(buffer=particle_buffer)),
             ],
         )
-        encoder = device.create_command_encoder()
-        render = encoder.begin_render_pass(
-            color_attachments=[
-                dict(
-                    view=texture.create_view(),
-                    resolve_target=None,
-                    clear_value=(0, 0, 0, 0),
-                    load_op="clear",
-                    store_op="store",
-                )
-            ]
-        )
-        render.set_pipeline(pipeline)
-        render.set_bind_group(0, bind)
-        render.draw(6, len(x) * nx * ny)
-        render.end()
-        device.queue.submit([encoder.finish()])
-        pixels = device.queue.read_texture(
+        for start in range(0, len(x), batch_size):
+            stop = min(start + batch_size, len(x))
+            batch = slice(start, stop)
+            count = stop - start
+            particles = particle_data[:count]
+            particles[:, 0] = x[batch]
+            particles[:, 1] = y[batch]
+            particles[:, 2] = radius[batch]
+            particles[:, 3] = coefficients[batch] / scale
+            counts[0] = count
+            queue.write_buffer(particle_buffer, 0, particles)
+            queue.write_buffer(uniform, 0, params)
+
+            encoder = device.create_command_encoder()
+            render = encoder.begin_render_pass(
+                color_attachments=[
+                    dict(
+                        view=view,
+                        resolve_target=None,
+                        clear_value=(0, 0, 0, 0),
+                        load_op="clear" if start == 0 else "load",
+                        store_op="store",
+                    )
+                ]
+            )
+            render.set_pipeline(pipeline)
+            render.set_bind_group(0, bind)
+            render.draw(6, count * nx * ny)
+            render.end()
+            # Submit this draw before queuing writes for the next batch.
+            queue.submit([encoder.finish()])
+
+        pixels = queue.read_texture(
             dict(texture=texture), dict(bytes_per_row=res * 4), (res, res, 1)
         )
         # WebGPU returns (y, x); the projection API expects (x, y).
         image[:] = np.frombuffer(pixels, np.float32).reshape(res, res).T * scale
-    finally:
-        texture.destroy()
-        uniform.destroy()
-        particle_buffer.destroy()
     return image
 
 

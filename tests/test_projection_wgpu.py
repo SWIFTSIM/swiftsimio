@@ -128,6 +128,47 @@ def test_matches_kernel(box):
     np.testing.assert_allclose(actual, expected, rtol=3e-4, atol=2e-4)
 
 
+@pytest.mark.parametrize(
+    "limit", ["max-buffer-size", "max-storage-buffer-binding-size"]
+)
+def test_particle_batches(wgpu_device, monkeypatch, limit):
+    """
+    Compare batched and single-pass results for either particle buffer limit.
+
+    Parameters
+    ----------
+    wgpu_device : wgpu.GPUDevice
+        Device used by the projection backend.
+    monkeypatch : pytest.MonkeyPatch
+        Fixture used to simulate and enforce a smaller limit.
+    limit : str
+        Device limit that constrains the particle buffer.
+    """
+    import wgpu
+
+    args = (
+        [0.03, 0.72, 1.04, 0.08, 0.7],
+        [0.63, 0.22, 0.81, 0.64, 0.25],
+        [2.0, -0.7, 1.1, -0.6, 3.0],
+        [0.08, 0.045, 0.09, 0.08, 0.09],
+        65,
+        0.4,
+        0.7,
+    )
+    expected = scatter(*args)
+    limit_bytes = 39  # Two whole particles per batch, with a partial final batch.
+    monkeypatch.setitem(wgpu_device.limits, limit, limit_bytes)
+    create_buffer = wgpu_device.create_buffer
+
+    def create_limited_buffer(*, size, usage, **kwargs):
+        if usage & wgpu.BufferUsage.STORAGE:
+            assert size <= limit_bytes
+        return create_buffer(size=size, usage=usage, **kwargs)
+
+    monkeypatch.setattr(wgpu_device, "create_buffer", create_limited_buffer)
+    np.testing.assert_allclose(scatter(*args), expected, rtol=3e-4, atol=2e-4)
+
+
 @pytest.mark.usefixtures("wgpu_device")
 def test_unresolved_and_repeat():
     """Check unresolved kernel weights and clear the output between calls."""
