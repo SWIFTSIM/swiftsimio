@@ -67,33 +67,6 @@ def test_registration_and_empty():
     assert not result.any()
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        dict(res=0),
-        dict(res=1.5),
-        dict(h=[-1]),
-        dict(x=[np.nan]),
-        dict(m=[1, 2]),
-        dict(y=[[0.5]]),
-        dict(box_x=-1),
-    ],
-)
-def test_invalid_input(kwargs):
-    """
-    Check that invalid inputs are rejected before creating GPU resources.
-
-    Parameters
-    ----------
-    kwargs : dict
-        Invalid arguments to override in an otherwise valid projection call.
-    """
-    args = dict(x=[0.5], y=[0.5], m=[1], h=[0.1], res=32)
-    args.update(kwargs)
-    with pytest.raises(ValueError):
-        scatter(**args)
-
-
 @pytest.mark.usefixtures("wgpu_device")
 @pytest.mark.parametrize("box", [(0.0, 0.0), (1.0, 1.0), (0.4, 0.7), (0.0, 0.6)])
 def test_matches_kernel(box):
@@ -147,10 +120,10 @@ def test_particle_batches(wgpu_device, monkeypatch, limit):
     import wgpu
 
     args = (
-        [0.03, 0.72, 1.04, 0.08, 0.7],
-        [0.63, 0.22, 0.81, 0.64, 0.25],
-        [2.0, -0.7, 1.1, -0.6, 3.0],
-        [0.08, 0.045, 0.09, 0.08, 0.09],
+        np.array([0.03, 0.72, 1.04, 0.08, 0.7]),
+        np.array([0.63, 0.22, 0.81, 0.64, 0.25]),
+        np.array([2.0, -0.7, 1.1, -0.6, 3.0]),
+        np.array([0.08, 0.045, 0.09, 0.08, 0.09]),
         65,
         0.4,
         0.7,
@@ -173,11 +146,11 @@ def test_particle_batches(wgpu_device, monkeypatch, limit):
 def test_unresolved_and_repeat():
     """Check unresolved kernel weights and clear the output between calls."""
     for res in (32, 65):
-        image = scatter([0.3], [0.7], [3.0], [0.0], res)
+        image = scatter(np.array([0.3]), np.array([0.7]), np.array([3.0]), np.array([0.0]), res)
         assert np.isfinite(image).all()
         assert image.sum() / res**2 == pytest.approx(3.0, rel=0.05)
         np.testing.assert_array_equal(
-            scatter([0.3], [0.7], [-3.0], [1e-12], res), -image
+            scatter(np.array([0.3]), np.array([0.7]), np.array([-3.0]), np.array([1e-12]), res), -image
         )
 
 

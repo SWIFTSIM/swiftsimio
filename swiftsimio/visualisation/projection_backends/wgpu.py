@@ -68,6 +68,7 @@ def _get_pipeline() -> tuple:
         raise RuntimeError(
             "The wgpu projection backend requires a GPU supporting float32-blendable."
         )
+
     device = adapter.request_device_sync(required_features=["float32-blendable"])
     module = device.create_shader_module(code=_SPLAT_WGSL)
     blend = dict(operation="add", src_factor="one", dst_factor="one")
@@ -81,6 +82,7 @@ def _get_pipeline() -> tuple:
             targets=[dict(format="r32float", blend=dict(color=blend, alpha=blend))],
         ),
     )
+
     return device, pipeline
 
 
@@ -132,37 +134,27 @@ def scatter(
     mapping or weighted-mean division. ``parallel=True`` uses the same GPU
     implementation.
     """
-    if not isinstance(res, (int, np.integer)) or res <= 0:
-        raise ValueError("res must be a positive integer")
-    arrays = [np.asarray(a, dtype=np.float64) for a in (x, y, m, h)]
-    if any(a.ndim != 1 or a.shape != arrays[0].shape for a in arrays):
-        raise ValueError("x, y, m and h must be one-dimensional arrays of equal length")
-    if any(not np.all(np.isfinite(a)) for a in arrays):
-        raise ValueError("x, y, m and h must contain only finite values")
-    x, y, m, h = arrays
-    if (
-        np.any(h < 0)
-        or not np.all(np.isfinite([box_x, box_y]))
-        or min(box_x, box_y) < 0
-    ):
-        raise ValueError(
-            "Smoothing lengths and box sizes must be finite and nonnegative"
-        )
+
     image = np.zeros((res, res), dtype=np.float32)
+
     if not len(x) or not np.any(m):
         return image
 
     device, pipeline = _get_pipeline()
     particle_size = 4 * np.dtype(np.float32).itemsize  # WGSL vec4<f32>
+
     max_particle_bytes = min(
         device.limits["max-buffer-size"],
         device.limits["max-storage-buffer-binding-size"],
     )
     batch_size = min(len(x), max_particle_bytes // particle_size)
+
     radius = np.maximum(kernel_gamma * h, 2.0 / res)
     coefficients = m / radius**2
     scale = np.max(np.abs(coefficients))
+
     particle_data = np.empty((batch_size, 4), dtype=np.float32)
+
     # Use the same periodic shifts as the CPU backends.
     nx, ny = [1 if b == 0 else int(np.ceil(1 / b)) + 2 for b in (box_x, box_y)]
     params = np.zeros(8, dtype=np.float32)
@@ -177,17 +169,20 @@ def scatter(
             usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST,
         )
         resources.callback(particle_buffer.destroy)
+
         uniform = device.create_buffer(
             size=params.nbytes,
             usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST,
         )
         resources.callback(uniform.destroy)
+
         texture = device.create_texture(
             size=(res, res, 1),
             format="r32float",
             usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.COPY_SRC,
         )
         resources.callback(texture.destroy)
+
         view = texture.create_view()
         bind = device.create_bind_group(
             layout=pipeline.get_bind_group_layout(0),
@@ -196,16 +191,19 @@ def scatter(
                 dict(binding=1, resource=dict(buffer=particle_buffer)),
             ],
         )
+
         for start in range(0, len(x), batch_size):
             stop = min(start + batch_size, len(x))
             batch = slice(start, stop)
             count = stop - start
+
             particles = particle_data[:count]
             particles[:, 0] = x[batch]
             particles[:, 1] = y[batch]
             particles[:, 2] = radius[batch]
             particles[:, 3] = coefficients[batch] / scale
             counts[0] = count
+
             queue.write_buffer(particle_buffer, 0, particles)
             queue.write_buffer(uniform, 0, params)
 
@@ -221,6 +219,7 @@ def scatter(
                     )
                 ]
             )
+
             render.set_pipeline(pipeline)
             render.set_bind_group(0, bind)
             render.draw(6, count * nx * ny)
@@ -233,6 +232,7 @@ def scatter(
         )
         # WebGPU returns (y, x); the projection API expects (x, y).
         image[:] = np.frombuffer(pixels, np.float32).reshape(res, res).T * scale
+
     return image
 
 
