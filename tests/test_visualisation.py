@@ -1339,6 +1339,59 @@ class TestNestedVolumeRender:
         np.testing.assert_allclose(image, expected)
         np.testing.assert_allclose(image, backend_set["scatter"](**kwargs))
 
+    @pytest.mark.parametrize("resolution", [50, 61])
+    def test_any_resolution(self, resolution):
+        """Resolutions not divisible by 2**nlevels work, in serial and parallel."""
+        number_of_parts = 2000
+
+        rng = np.random.default_rng(seed=3)
+        coordinates = rng.random((3, number_of_parts)).astype(np.float64)
+        hsml = (rng.random(number_of_parts).astype(np.float32) * 0.1).clip(1e-3)
+        masses = rng.random(number_of_parts).astype(np.float32)
+        kwargs = dict(
+            x=coordinates[0],
+            y=coordinates[1],
+            z=coordinates[2],
+            m=masses,
+            h=hsml,
+            res=resolution,
+            box_x=1.0,
+            box_y=1.0,
+            box_z=1.0,
+        )
+
+        # ntarget=2 places most particles on coarse levels
+        image = volume_render_backends["nested"](**kwargs, ntarget=2, nlevels=4)
+        image_par = volume_render_backends_parallel["nested"](
+            **kwargs, ntarget=2, nlevels=4
+        )
+
+        assert image.shape == (resolution, resolution, resolution)
+        assert (image >= 0).all()
+        assert np.isclose(image, image_par).all()
+        cell_volume = (1.0 / resolution) ** 3
+        deposited_mass = float(image.sum()) * cell_volume
+        assert np.isclose(deposited_mass, float(masses.sum()), rtol=0.02)
+
+    @pytest.mark.parametrize("coarse_res,fine_res", [(16, 32), (31, 61), (7, 13)])
+    def test_remap_between_levels(self, coarse_res, fine_res):
+        """The remap between two levels keeps the mass of every coarse cell."""
+        from swiftsimio.visualisation.volume_render_backends.nested_grids_scatter import (  # noqa: E501
+            _remap_table,
+        )
+
+        index, weight = _remap_table(coarse_res, fine_res)
+
+        assert (weight >= 0).all()
+        # The mass of each coarse cell, summed over the fine cells it is spread to
+        mass = np.zeros(coarse_res)
+        np.add.at(mass, index, weight * coarse_res / fine_res)
+        assert np.allclose(mass, 1.0, rtol=1e-6)
+        if fine_res == 2 * coarse_res:
+            # A factor of two gives the trilinear weights 3/4 and 1/4
+            interior = weight[2:-2]
+            assert set(np.unique(interior[interior > 0])) == {0.25, 0.75}
+
 
 def test_selection_render(cosmological_volume_only_single_local):
     """

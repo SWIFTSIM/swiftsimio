@@ -80,7 +80,9 @@ def assign_levels(
     return level_index, deepest
 
 
-def validate_hierarchy(res: int, ntarget: int, nlevels: int) -> tuple:
+def validate_hierarchy(
+    res: int, ntarget: int, nlevels: int, any_resolution: bool = False
+) -> tuple:
     """
     Validate the hierarchy parameters and return them as integers.
 
@@ -92,6 +94,9 @@ def validate_hierarchy(res: int, ntarget: int, nlevels: int) -> tuple:
         Target kernel support radius, in cells.
     nlevels : int-like
         Maximum hierarchy depth.
+    any_resolution : bool
+        If ``True``, any positive ``res`` is accepted, for backends whose levels
+        need not be exactly half the size of the next finer one.
 
     Returns
     -------
@@ -105,8 +110,9 @@ def validate_hierarchy(res: int, ntarget: int, nlevels: int) -> tuple:
     Raises
     ------
     ValueError
-        If ``res`` is not a positive even integer divisible by ``2**nlevels``,
-        if ``nlevels`` is negative, or if ``ntarget`` is not positive.
+        If ``res`` is not a positive even integer divisible by ``2**nlevels``
+        (only positive if ``any_resolution``), if ``nlevels`` is negative, or if
+        ``ntarget`` is not positive.
     """
     res = int(res)
     ntarget = int(ntarget)
@@ -118,14 +124,14 @@ def validate_hierarchy(res: int, ntarget: int, nlevels: int) -> tuple:
         raise ValueError(
             f"The number of hierarchy levels cannot be negative. Got nlevels={nlevels}."
         )
-    if res % 2 != 0:
+    if not any_resolution and res % 2 != 0:
         raise ValueError(
             f"The nested backend requires an even pixel size because each "
             f"hierarchy step coarsens the grid by exactly a factor of two. "
             f"Got res={res}. Choose an even pixel size."
         )
     required_divisor = 1 << nlevels
-    if res % required_divisor != 0:
+    if not any_resolution and res % required_divisor != 0:
         max_levels = 0
         remaining_res = res
         while remaining_res % 2 == 0:
