@@ -93,8 +93,13 @@ def _download(filename: str) -> bool:
                     handle.write(chunk)
     except (requests.RequestException, OSError):
         # It may have written an empty or partial file, kill it.
-        if os.path.exists(partial_location):
+        if os.path.isfile(partial_location):
             os.remove(partial_location)
+        elif os.path.exists(partial_location):
+            raise RuntimeError(
+                f"Partially downloaded fragment {partial_location} is not a file, "
+                "may require manual cleanup."
+            )
         return False
 
     os.replace(partial_location, file_location)
