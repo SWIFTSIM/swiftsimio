@@ -53,7 +53,10 @@ from numba import get_num_threads, njit, prange
 
 from swiftsimio.visualisation.nested_grids import (
     assign_levels,
+    fine_range,
     prepare_particle_arrays,
+    remap_table,
+    remap_value,
     validate_hierarchy,
 )
 from swiftsimio.visualisation.slice_backends.sph import (
@@ -478,155 +481,6 @@ def _scatter_particles(
                     )
 
 
-@njit(cache=True, fastmath=True, nogil=True)
-def _tent_integral(t: float) -> float:
-    """
-    Integrate a unit tent ``max(0, 1 - |s|)`` from ``s = -1`` to ``s = t``.
-
-    Parameters
-    ----------
-    t : float
-        Upper limit of the integral.
-
-    Returns
-    -------
-    float
-        The integral, between 0 and 1.
-    """
-    if t <= -1.0:
-        return 0.0
-    if t <= 0.0:
-        return 0.5 * (t + 1.0) ** 2
-    if t <= 1.0:
-        return 1.0 - 0.5 * (1.0 - t) ** 2
-    return 1.0
-
-
-@njit(cache=True, fastmath=True, nogil=True)
-def _remap_table(coarse_res: int, fine_res: int) -> tuple:
-    """
-    Tabulate the weights that remap a coarse 1D grid onto a finer one.
-
-    Both grids cover [0, 1]. The mass of each coarse cell is spread over a tent
-    one coarse cell wide on either side of its centre, reflected at the edges of
-    the grid, and each fine cell takes the average of the tents over its extent.
-    Each coarse cell therefore keeps its mass, and no weight is negative. When
-    the fine grid has exactly twice as many cells, the weights are 3/4 and 1/4,
-    as in trilinear interpolation.
-
-    Parameters
-    ----------
-    coarse_res : int
-        Number of coarse cells.
-    fine_res : int
-        Number of fine cells, at least ``coarse_res``.
-
-    Returns
-    -------
-    index : np.ndarray[int32, shape=(fine_res, 4)]
-        The coarse cells that contribute to each fine cell.
-    weight : np.ndarray[float32, shape=(fine_res, 4)]
-        Their weights: a fine cell's value is the weighted sum of these coarse
-        values.
-    """
-    index = np.zeros((fine_res, 4), dtype=np.int32)
-    weight = np.zeros((fine_res, 4), dtype=np.float32)
-    for fine in range(fine_res):
-        # Work in units of coarse cells: the fine cell is [left, right]
-        left = fine * coarse_res / fine_res
-        right = (fine + 1) * coarse_res / fine_res
-        first = int(left) - 1
-        for k in range(4):
-            coarse = min(max(first + k, 0), coarse_res - 1)
-            index[fine, k] = coarse
-            if first + k != coarse:
-                # Beyond the edge of the grid: covered by the reflections below
-                continue
-            total = 0.0
-            # The tent and its reflections in both edges of the grid
-            for centre in (
-                coarse + 0.5,
-                -(coarse + 0.5),
-                2 * coarse_res - coarse - 0.5,
-            ):
-                total += _tent_integral(right - centre) - _tent_integral(left - centre)
-            weight[fine, k] = total / (right - left)
-    return index, weight
-
-
-@njit(cache=True, fastmath=True, nogil=True)
-def _remap_value(
-    line: NDArray[np.float32],
-    line_start: int,
-    index: NDArray[np.int32],
-    weight: NDArray[np.float32],
-    fine: int,
-) -> np.float32:
-    """
-    Compute the value of one fine cell from a line of coarse cells.
-
-    Parameters
-    ----------
-    line : np.ndarray[float32]
-        Values of the coarse cells ``line_start`` to ``line_start + line.size - 1``.
-        Cells outside this range are zero.
-    line_start : int
-        Coarse index of ``line[0]``.
-    index : np.ndarray[int32]
-        Contributing coarse cells, from :func:`_remap_table`.
-    weight : np.ndarray[float32]
-        Their weights, from :func:`_remap_table`.
-    fine : int
-        The fine cell.
-
-    Returns
-    -------
-    np.float32
-        The value of the fine cell.
-    """
-    total = np.float32(0.0)
-    for k in range(4):
-        position = index[fine, k] - line_start
-        if weight[fine, k] != 0.0 and 0 <= position < line.size:
-            total += weight[fine, k] * line[position]
-    return total
-
-
-@njit(cache=True, fastmath=True, nogil=True)
-def _fine_range(
-    index: NDArray[np.int32], weight: NDArray[np.float32], first: int, last: int
-) -> tuple:
-    """
-    Find the fine cells that the coarse cells ``first`` to ``last`` contribute to.
-
-    Parameters
-    ----------
-    index : np.ndarray[int32]
-        Contributing coarse cells, from :func:`_remap_table`.
-    weight : np.ndarray[float32]
-        Their weights, from :func:`_remap_table`.
-    first : int
-        First coarse cell.
-    last : int
-        Last coarse cell.
-
-    Returns
-    -------
-    start : int
-        First fine cell.
-    stop : int
-        One past the last fine cell.
-    """
-    start = index.shape[0]
-    stop = 0
-    for fine in range(index.shape[0]):
-        for k in range(4):
-            if weight[fine, k] != 0.0 and first <= index[fine, k] <= last:
-                start = min(start, fine)
-                stop = max(stop, fine + 1)
-    return start, stop
-
-
 @njit(fastmath=True, cache=True, nogil=True, boundscheck=False, error_model="numpy")
 def _collapse_serial_flat(
     finest: NDArray[np.float32],
@@ -645,7 +499,7 @@ def _collapse_serial_flat(
     bounding box of occupied coarse cells is visited, keeping the work
     proportional to the number of particles rather than the grid volume.
 
-    The remap (see :func:`_remap_table`) is applied along x, then y, then z, one
+    The remap (see :func:`~swiftsimio.visualisation.nested_grids.remap_table`) is applied along x, then y, then z, one
     fine x-plane at a time, so it works for any pair of grid sizes. It keeps the
     mass of every coarse cell, never creates negative values, and for grids that
     differ by exactly a factor of two it is trilinear interpolation.
@@ -688,12 +542,12 @@ def _collapse_serial_flat(
                 (fine_res, fine_res, fine_res)
             )
 
-        index, weight = _remap_table(coarse_res, fine_res)
+        index, weight = remap_table(coarse_res, fine_res)
         x0, y0, z0 = bounds_min[level, 0], bounds_min[level, 1], bounds_min[level, 2]
         x1, y1, z1 = bounds_max[level, 0], bounds_max[level, 1], bounds_max[level, 2]
-        fine_x_start, fine_x_stop = _fine_range(index, weight, x0, x1)
-        fine_y_start, fine_y_stop = _fine_range(index, weight, y0, y1)
-        fine_z_start, fine_z_stop = _fine_range(index, weight, z0, z1)
+        fine_x_start, fine_x_stop = fine_range(index, weight, x0, x1)
+        fine_y_start, fine_y_stop = fine_range(index, weight, y0, y1)
+        fine_z_start, fine_z_stop = fine_range(index, weight, z0, z1)
 
         # Coarse cells outside the occupied box are zero, so the remap of a
         # fine x-plane only needs the box in y and z.
@@ -702,7 +556,7 @@ def _collapse_serial_flat(
         for fine_x in range(fine_x_start, fine_x_stop):
             for coarse_y in range(y0, y1 + 1):
                 for coarse_z in range(z0, z1 + 1):
-                    plane[coarse_y - y0, coarse_z - z0] = _remap_value(
+                    plane[coarse_y - y0, coarse_z - z0] = remap_value(
                         source[x0 : x1 + 1, coarse_y, coarse_z],
                         x0,
                         index,
@@ -711,7 +565,7 @@ def _collapse_serial_flat(
                     )
             for fine_y in range(fine_y_start, fine_y_stop):
                 for coarse_z in range(z0, z1 + 1):
-                    row[coarse_z - z0] = _remap_value(
+                    row[coarse_z - z0] = remap_value(
                         plane[:, coarse_z - z0],
                         y0,
                         index,
@@ -719,7 +573,7 @@ def _collapse_serial_flat(
                         fine_y,
                     )
                 for fine_z in range(fine_z_start, fine_z_stop):
-                    destination[fine_x, fine_y, fine_z] += _remap_value(
+                    destination[fine_x, fine_y, fine_z] += remap_value(
                         row, z0, index, weight, fine_z
                     )
 
@@ -1029,9 +883,7 @@ def _prepare(
     nlevels : int
         Maximum hierarchy depth.
     """
-    res, ntarget, nlevels = validate_hierarchy(
-        res, ntarget, nlevels, any_resolution=True
-    )
+    res, ntarget, nlevels = validate_hierarchy(res, ntarget, nlevels)
     x, y, z, m, h = prepare_particle_arrays({"x": x, "y": y, "z": z}, m, h)
     return x, y, z, m, h, res, ntarget, nlevels
 
