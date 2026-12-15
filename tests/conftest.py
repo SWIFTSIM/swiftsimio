@@ -179,15 +179,13 @@ def pytest_sessionstart(session: pytest.Session):
     """
     Download test data before any tests run.
 
-    With ``pytest-xdist`` this runs only in the controller process, before the
-    workers are started. Files are downloaded concurrently.
-
     Parameters
     ----------
     session : pytest.Session
         The pytest session.
     """
     if not hasattr(session.config, "workerinput"):
+        # with ``pytest-xdist`` this runs only in the controller process, not workers
         n = session.config.getoption("numprocesses", default=None) or 1
         preload_test_data(max_workers=n)
 
