@@ -7,7 +7,7 @@ This includes:
 + scipy.spatial: KDTrees
 + numba: acceleration
 + hdfstream: remote data access
-+ wgpu: GPU projection
++ wgpu: gpu-accelerated visualization
 """
 
 from typing import Iterable, Callable, Any
