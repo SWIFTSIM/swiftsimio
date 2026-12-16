@@ -26,6 +26,7 @@ from swiftsimio.visualisation.power_spectrum import (
     folded_depositions_to_power_spectrum,
 )
 from swiftsimio.visualisation.smoothing_length import generate_smoothing_lengths
+from swiftsimio.visualisation.kernels import kernel_names, specialise_for_kernel
 from swiftsimio.optional_packages import CudaSupportError, CUDA_AVAILABLE
 
 from swiftsimio.objects import cosmo_array, cosmo_quantity, a
@@ -109,7 +110,8 @@ class TestProjection:
 
         return
 
-    def test_scatter_mass_conservation(self):
+    @pytest.mark.parametrize("kernel", kernel_names)
+    def test_scatter_mass_conservation(self, kernel):
         """Check that projecting insets all of the mass into the projection."""
         np.random.seed(971_263)
         # Width of 0.8 centered on 0.5, 0.5.
@@ -122,7 +124,7 @@ class TestProjection:
         total_mass = np.sum(m)
 
         for resolution in resolutions:
-            scatter = projection_backends["fast"]
+            scatter = specialise_for_kernel(projection_backends["fast"], kernel)
             image = scatter(x=x, y=y, m=m, h=h, res=resolution, box_x=1.0, box_y=1.0)
             mass_in_image = image.sum() / (resolution**2)
 
@@ -131,8 +133,9 @@ class TestProjection:
 
         return
 
+    @pytest.mark.parametrize("kernel", kernel_names)
     @pytest.mark.parametrize("backend", ["fast", "nested"])
-    def test_scatter_parallel(self, backend, save=False):
+    def test_scatter_parallel(self, backend, kernel, save=False):
         """Check that parallel projection is equivalent to serial projection."""
         number_of_parts = 1000
         h_max = np.float32(0.05)
@@ -146,8 +149,10 @@ class TestProjection:
         hsml = np.random.rand(number_of_parts).astype(np.float32) * h_max
         masses = np.ones(number_of_parts, dtype=np.float32)
 
-        scatter = projection_backends[backend]
-        scatter_parallel = projection_backends_parallel[backend]
+        scatter = specialise_for_kernel(projection_backends[backend], kernel)
+        scatter_parallel = specialise_for_kernel(
+            projection_backends_parallel[backend], kernel
+        )
         image = scatter(
             x=coordinates[0],
             y=coordinates[1],
@@ -455,7 +460,8 @@ class TestNestedProjection:
         ratios = np.abs(image_fast[nonzero] / image_nested[nonzero] - 1)
         assert np.sum(ratios < 0.1) / ratios.size > 0.95
 
-    def test_mass_conservation(self):
+    @pytest.mark.parametrize("kernel", kernel_names)
+    def test_mass_conservation(self, kernel):
         """Total mass deposited by the nested backend should equal total input mass."""
         number_of_parts = 1000
         resolution = 64
@@ -465,7 +471,7 @@ class TestNestedProjection:
         hsml = (rng.random(number_of_parts).astype(np.float32) * 0.2).clip(1e-4)
         masses = rng.random(number_of_parts).astype(np.float32)
 
-        image = projection_backends["nested"](
+        image = specialise_for_kernel(projection_backends["nested"], kernel)(
             x=coordinates[0],
             y=coordinates[1],
             m=masses,
@@ -545,7 +551,8 @@ class TestSlice:
 
         return
 
-    def test_slice_parallel(self, save=False):
+    @pytest.mark.parametrize("kernel", kernel_names)
+    def test_slice_parallel(self, kernel, save=False):
         """Check that parallel slice and serial slice are equivalent."""
         number_of_parts = 1000
         h_max = np.float32(0.05)
@@ -561,7 +568,15 @@ class TestSlice:
         masses = np.ones(number_of_parts, dtype=np.float32)
 
         for backend in slice_backends.keys():
-            image = slice_backends[backend](
+            # only the sph backend uses a kernel
+            scatter, scatter_parallel = (
+                slice_backends[backend],
+                slice_backends_parallel[backend],
+            )
+            if backend == "sph":
+                scatter = specialise_for_kernel(scatter, kernel)
+                scatter_parallel = specialise_for_kernel(scatter_parallel, kernel)
+            image = scatter(
                 x=coordinates[0],
                 y=coordinates[1],
                 z=coordinates[2],
@@ -574,7 +589,7 @@ class TestSlice:
                 box_y=1.0,
                 box_z=1.0,
             )
-            image_par = slice_backends_parallel[backend](
+            image_par = scatter_parallel(
                 x=coordinates[0],
                 y=coordinates[1],
                 z=coordinates[2],
@@ -855,8 +870,9 @@ class TestVolumeRender:
 
         return
 
+    @pytest.mark.parametrize("kernel", kernel_names)
     @pytest.mark.parametrize("backend", ["scatter", "nested"])
-    def test_volume_parallel(self, backend):
+    def test_volume_parallel(self, backend, kernel):
         """Check that volume render in parallel matches serial volume render."""
         number_of_parts = 1000
         h_max = np.float32(0.05)
@@ -870,7 +886,7 @@ class TestVolumeRender:
         hsml = np.random.rand(number_of_parts).astype(np.float32) * h_max
         masses = np.ones(number_of_parts, dtype=np.float32)
 
-        scatter = volume_render_backends[backend]
+        scatter = specialise_for_kernel(volume_render_backends[backend], kernel)
         image = scatter(
             x=coordinates[0],
             y=coordinates[1],
@@ -882,7 +898,9 @@ class TestVolumeRender:
             box_y=1.0,
             box_z=1.0,
         )
-        scatter_parallel = volume_render_backends_parallel[backend]
+        scatter_parallel = specialise_for_kernel(
+            volume_render_backends_parallel[backend], kernel
+        )
         image_par = scatter_parallel(
             x=coordinates[0],
             y=coordinates[1],
@@ -1275,7 +1293,8 @@ class TestNestedVolumeRender:
         ratios = np.abs(image_scatter[nonzero] / image_nested[nonzero] - 1)
         assert np.sum(ratios < 0.1) / ratios.size > 0.95
 
-    def test_mass_conservation(self):
+    @pytest.mark.parametrize("kernel", kernel_names)
+    def test_mass_conservation(self, kernel):
         """Total mass deposited by the nested backend should equal total input mass."""
         number_of_parts = 1000
         resolution = 32
@@ -1285,7 +1304,7 @@ class TestNestedVolumeRender:
         hsml = (rng.random(number_of_parts).astype(np.float32) * 0.05).clip(1e-4)
         masses = rng.random(number_of_parts).astype(np.float32)
 
-        scatter = volume_render_backends["nested"]
+        scatter = specialise_for_kernel(volume_render_backends["nested"], kernel)
         image = scatter(
             x=coordinates[0],
             y=coordinates[1],
