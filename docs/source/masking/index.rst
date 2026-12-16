@@ -329,6 +329,21 @@ are using many indices (over 1000), you should use ``mask.convert_masks_to_bool(
 before using the mask to benefit from range reading of overlapping rows in a
 single chunk.
 
+Chunk cache
+-----------
+
+SWIFT compresses particle data in chunks of :math:`2^{20}` rows (24 MiB for
+double-precision coordinates). ``swiftsimio`` opens files with a 32 MiB HDF5
+chunk cache, so that a masked read decompresses each chunk once rather than
+once per selected cell. Set the ``SWIFTSIMIO_CHUNK_CACHE_MIB`` environment
+variable to change this. The cache should be at least as large as the
+largest chunk you read; a larger cache does not make masked reads faster.
+
+When reading a virtual snapshot that combines several files, HDF5 keeps a
+separate cache for each file a read touches. A single read can therefore
+use up to the cache size times the number of files it touches. This memory
+is freed when the read finishes.
+
 Writing subset of snapshot
 --------------------------
 In some cases it may be useful to write a subset of an existing snapshot to its

@@ -1,42 +1,57 @@
 """Provide a mixin class for managing file handles."""
 
+import os
 from contextlib import contextmanager
 from typing import ContextManager
 from pathlib import Path
 import h5py
 
-#: HDF5 chunk-cache size (bytes) for snapshot files opened by swiftsimio.
+#: Environment variable that sets the HDF5 chunk-cache size, in MiB, for files
+#: that swiftsimio opens for reading.
+CHUNK_CACHE_ENV_VAR = "SWIFTSIMIO_CHUNK_CACHE_MIB"
+
+#: Default HDF5 chunk-cache size in MiB.
 #:
 #: SWIFT writes particle datasets in chunks of 2**20 rows: 4 MiB for a float32
-#: scalar and 24 MiB for a float64 3-vector. HDF5's default cache is 1 MiB,
-#: so no chunk would ever be kept, and every read smaller than a chunk would
-#: decompress the whole chunk again. The cache is per open dataset and only
-#: holds chunks that are actually read, so this is a ceiling, not an allocation.
-#: For a virtual (multi-file) snapshot HDF5 applies it to every source file too.
-CHUNK_CACHE_BYTES = 256 * 1024**2
+#: scalar and 24 MiB for a float64 3-vector. HDF5's default cache is 1 MiB, so
+#: no chunk is ever kept and every read smaller than a chunk decompresses the
+#: whole chunk again. Masked reads move through a file in order, so a cache that
+#: holds one chunk is enough; a larger one gives no further speed-up.
+#:
+#: The cache is per open dataset and fills only with chunks that are read. For a
+#: virtual (multi-file) snapshot each source file gets its own cache, so a read
+#: that touches N files can use up to N times this much memory, until the
+#: dataset is closed.
+DEFAULT_CHUNK_CACHE_MIB = 32
 
-#: Hash-table slots for the chunk cache; prime and well above the number of
-#: chunks in any dataset, so chunks do not collide and evict each other.
-CHUNK_CACHE_SLOTS = 100_003
 
-
-def _open_snapshot_file(filename: Path) -> h5py.File:
+def _chunk_cache_bytes() -> int:
     """
-    Open a snapshot file read-only with a chunk cache sized for SWIFT output.
-
-    Parameters
-    ----------
-    filename : Path
-        The file to open.
+    Get the chunk-cache size in bytes, from the environment or the default.
 
     Returns
     -------
-    h5py.File
-        The open file.
+    int
+        The chunk-cache size in bytes.
+
+    Raises
+    ------
+    ValueError
+        If the environment variable is set but is not a non-negative number.
     """
-    return h5py.File(
-        filename, "r", rdcc_nbytes=CHUNK_CACHE_BYTES, rdcc_nslots=CHUNK_CACHE_SLOTS
-    )
+    value = os.environ.get(CHUNK_CACHE_ENV_VAR)
+    if value is None:
+        return DEFAULT_CHUNK_CACHE_MIB * 1024**2
+    try:
+        mib = float(value)
+    except ValueError:
+        mib = -1.0
+    if not mib >= 0:
+        raise ValueError(
+            f"{CHUNK_CACHE_ENV_VAR} must be a non-negative number of MiB, "
+            f"got {value!r}."
+        )
+    return int(mib * 1024**2)
 
 
 class HandleProvider:
@@ -65,6 +80,20 @@ class HandleProvider:
 
         return
 
+    def _open_snapshot_file(self) -> h5py.File:
+        """
+        Open ``self.filename`` read-only with a chunk cache sized for SWIFT output.
+
+        The cache size is :data:`DEFAULT_CHUNK_CACHE_MIB`, or the value of the
+        ``SWIFTSIMIO_CHUNK_CACHE_MIB`` environment variable if it is set.
+
+        Returns
+        -------
+        h5py.File
+            The open file.
+        """
+        return h5py.File(self.filename, "r", rdcc_nbytes=_chunk_cache_bytes())
+
     @property
     def handle(self) -> h5py.File:
         """
@@ -86,7 +115,7 @@ class HandleProvider:
                 raise RuntimeError(
                     f"File handle is managed externally but is {self._handle}."
                 )
-            self._handle = _open_snapshot_file(self.filename)
+            self._handle = self._open_snapshot_file()
         return self._handle
 
     def _close_handle_if_manager(self) -> None:
@@ -111,5 +140,5 @@ class HandleProvider:
         if self._handle:
             yield self._handle
         else:
-            with _open_snapshot_file(self.filename) as handle:
+            with self._open_snapshot_file() as handle:
                 yield handle
