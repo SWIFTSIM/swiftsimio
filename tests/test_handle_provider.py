@@ -12,7 +12,19 @@ from swiftsimio._handle_provider import (
 
 @pytest.fixture
 def hdf5_file(tmp_path):
-    """Create a minimal HDF5 file to open."""
+    """
+    Create a minimal HDF5 file to open.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        Temporary directory provided by pytest.
+
+    Returns
+    -------
+    Path
+        The file that was created.
+    """
     filename = tmp_path / "file.hdf5"
     with h5py.File(filename, "w") as handle:
         handle.create_dataset("x", data=[1, 2, 3])
@@ -20,7 +32,19 @@ def hdf5_file(tmp_path):
 
 
 def _cache_nbytes(handle: h5py.File) -> int:
-    """Return the raw-data chunk-cache size (bytes) of an open file."""
+    """
+    Return the raw-data chunk-cache size (bytes) of an open file.
+
+    Parameters
+    ----------
+    handle : h5py.File
+        The open file.
+
+    Returns
+    -------
+    int
+        The chunk-cache size in bytes.
+    """
     return handle.id.get_access_plist().get_cache()[2]
 
 
