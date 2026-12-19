@@ -1340,6 +1340,69 @@ class TestNestedVolumeRender:
         np.testing.assert_allclose(image, backend_set["scatter"](**kwargs))
 
 
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("box_size", [0.0, 1.0])
+@pytest.mark.parametrize(
+    "backends, backends_parallel, backend, axes",
+    [
+        (projection_backends, projection_backends_parallel, backend, "xy")
+        for backend in projection_backends
+        if backend != "gpu"
+    ]
+    + [
+        (volume_render_backends, volume_render_backends_parallel, backend, "xyz")
+        for backend in volume_render_backends
+    ],
+)
+def test_scatter_multiple_fields(
+    backends, backends_parallel, backend, axes, box_size, parallel
+):
+    """Check that several fields at once match one call per field."""
+    scatter = (backends_parallel if parallel else backends)[backend]
+    rng = np.random.default_rng(42)
+    number_of_particles = 500
+    res = 16
+    kwargs = {axis: rng.uniform(0.0, 1.0, number_of_particles) for axis in axes}
+    kwargs.update({f"box_{axis}": box_size for axis in axes})
+    # include kernels small enough to fall into a single cell
+    kwargs["h"] = (10 ** rng.uniform(-2.5, -0.7, number_of_particles)).astype(
+        np.float32
+    )
+    kwargs["res"] = res
+    masses = rng.uniform(0.5, 1.5, (3, number_of_particles)).astype(np.float32)
+
+    images = scatter(**kwargs, m=masses)
+
+    assert images.shape == (3,) + (res,) * len(axes)
+    for field in range(3):
+        image = scatter(**kwargs, m=masses[field])
+        assert image.shape == (res,) * len(axes)
+        assert image.any()
+        assert np.allclose(images[field], image, rtol=1e-5, atol=0)
+
+
+@pytest.mark.parametrize("function", [project_gas, render_gas])
+def test_project_multiple_fields(function, cosmological_volume_only_single_local):
+    """Check that a list of fields gives the same images as one call per field."""
+    data = load(cosmological_volume_only_single_local)
+    project = ["masses", "temperatures", None]
+
+    images = function(data, resolution=32, project=project)
+
+    assert len(images) == len(project)
+    for name, image in zip(project, images):
+        expected = function(data, resolution=32, project=name)
+        assert image.units == expected.units
+        assert image.comoving == expected.comoving
+        assert image.cosmo_factor == expected.cosmo_factor
+        assert np.allclose(
+            image.to_value(image.units),
+            expected.to_value(image.units),
+            rtol=1e-5,
+            atol=0,
+        )
+
+
 def test_selection_render(cosmological_volume_only_single_local):
     """
     Check that we can run rendering on a sub-region of the volume.

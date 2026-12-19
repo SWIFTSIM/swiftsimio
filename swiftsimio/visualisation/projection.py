@@ -19,7 +19,7 @@ from swiftsimio.visualisation._vistools import (
 def project_pixel_grid(
     data: __SWIFTGroupDataset,
     resolution: int,
-    project: str | None = "masses",
+    project: str | list[str] | None = "masses",
     region: cosmo_array | None = None,
     mask: np.ndarray | None = None,
     rotation_matrix: np.ndarray | None = None,
@@ -28,7 +28,7 @@ def project_pixel_grid(
     backend: str = "fast",
     periodic: bool = True,
     **kwargs: dict[str, Any],
-) -> cosmo_array:
+) -> cosmo_array | list[cosmo_array]:
     r"""
     Create a 2D projection of a particle-carried field onto a 2D grid.
 
@@ -48,12 +48,14 @@ def project_pixel_grid(
         The resolution of the image. All images returned are square, ``res``
         by ``res``, pixel grids.
 
-    project : str, optional
+    project : str or list of str, optional
         Variable to project to get the weighted density of. By default, this
         is mass. If you would like to mass-weight any other variable, you can
         always create it as ``data.gas.my_variable = data.gas.other_variable
         * data.gas.masses``. The result is comoving if this is comoving, else
         it is physical.
+        A list of names projects several fields at once, sharing the kernel
+        evaluations, and returns a list with one result per field.
 
     region : cosmo_array, optional
         Region, determines where the image will be created (this corresponds
@@ -94,7 +96,7 @@ def project_pixel_grid(
 
     Returns
     -------
-    cosmo_array
+    cosmo_array or list of cosmo_array
         Projected image with units of project / length^2, of size ``res`` x ``res``.
         Comoving if ``project`` data are comoving, else physical.
 
@@ -148,7 +150,7 @@ def project_pixel_grid(
     backend_kwargs = dict(
         x=normed_x,
         y=normed_y,
-        m=m[mask],
+        m=[field[mask] for field in m] if isinstance(m, list) else m[mask],
         h=(hsml[mask] / region_info["max_range"]) if hsml is not None else None,
         res=resolution,
         box_x=region_info["periodic_box_x"],
@@ -169,13 +171,15 @@ def project_pixel_grid(
     )
 
     # trim the image to remove empty pixels
+    if isinstance(image, list):
+        return [field_image[:xres, :yres] for field_image in image]
     return image[:xres, :yres]
 
 
 def project_gas(
     data: SWIFTDataset,
     resolution: int,
-    project: str | None = "masses",
+    project: str | list[str] | None = "masses",
     region: cosmo_array | None = None,
     mask: np.ndarray | None = None,
     rotation_center: cosmo_array | None = None,
@@ -184,7 +188,7 @@ def project_gas(
     backend: str = "fast",
     periodic: bool = True,
     **kwargs: dict[str, Any],
-) -> cosmo_array:
+) -> cosmo_array | list[cosmo_array]:
     r"""
     Create a 2D projection of a gas particle-carried field onto a 2D grid.
 
@@ -204,12 +208,14 @@ def project_gas(
         The resolution of the image. All images returned are square, ``res``
         by ``res``, pixel grids.
 
-    project : str, optional
+    project : str or list of str, optional
         Variable to project to get the weighted density of. By default, this
         is mass. If you would like to mass-weight any other variable, you can
         always create it as ``data.gas.my_variable = data.gas.other_variable
         * data.gas.masses``. The result is comoving if this is comoving, else
         it is physical.
+        A list of names projects several fields at once, sharing the kernel
+        evaluations, and returns a list with one result per field.
 
     region : cosmo_array, optional
         Region, determines where the image will be created (this corresponds
@@ -250,7 +256,7 @@ def project_gas(
 
     Returns
     -------
-    cosmo_array
+    cosmo_array or list of cosmo_array
         Projected image with units of project / length^2, of size ``res`` x ``res``.
         Comoving if ``project`` data are comoving, else physical.
 

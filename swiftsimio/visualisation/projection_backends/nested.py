@@ -51,6 +51,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from numba import get_num_threads, njit, prange
+from swiftsimio.visualisation._vistools import deposit_each_field
 
 from swiftsimio.visualisation.nested_grids import (
     assign_levels,
@@ -800,6 +801,7 @@ def _prepare(
 # ---------------------------------------------------------------------------
 
 
+@deposit_each_field
 def scatter(
     x: NDArray[np.float64],
     y: NDArray[np.float64],
@@ -827,6 +829,8 @@ def scatter(
 
     m : np.ndarray[np.float32]
         Array of masses (or otherwise weights) of the particles.
+        Several fields can be deposited by passing an array of shape (fields,
+        particles); they are deposited one at a time.
 
     h : np.ndarray[np.float32]
         Array of smoothing lengths of the particles.
@@ -854,6 +858,8 @@ def scatter(
     -------
     np.ndarray[np.float32, shape=(res, res)]
         Pixel grid of the projected quantity.
+        If ``m`` has several fields, the grids of all fields are stacked along a new
+        first axis.
 
     See Also
     --------
@@ -865,6 +871,7 @@ def scatter(
     )
 
 
+@deposit_each_field
 def scatter_parallel(
     x: NDArray[np.float64],
     y: NDArray[np.float64],
@@ -892,6 +899,8 @@ def scatter_parallel(
 
     m : np.ndarray[np.float32]
         Array of masses (or otherwise weights) of the particles.
+        Several fields can be deposited by passing an array of shape (fields,
+        particles); they are deposited one at a time.
 
     h : np.ndarray[np.float32]
         Array of smoothing lengths of the particles.
@@ -919,6 +928,8 @@ def scatter_parallel(
     -------
     np.ndarray[np.float32, shape=(res, res)]
         Pixel grid of the projected quantity.
+        If ``m`` has several fields, the grids of all fields are stacked along a new
+        first axis.
 
     See Also
     --------

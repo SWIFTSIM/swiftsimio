@@ -1,6 +1,7 @@
 """Kernel evaluation on the GPU."""
 
 import numpy as np
+from swiftsimio.visualisation._vistools import deposit_each_field
 from swiftsimio.optional_packages import (
     CUDA_AVAILABLE,
     cuda_jit,
@@ -195,6 +196,7 @@ def scatter_gpu(
                     cuda.atomic.add(img, (cell_x, cell_y), mass * kernel_eval)
 
 
+@deposit_each_field
 def scatter(
     x: np.float64,
     y: np.float64,
@@ -221,6 +223,8 @@ def scatter(
 
     m : np.ndarray[np.float32]
         Array of masses (or otherwise weights) of the particles.
+        Several fields can be deposited by passing an array of shape (fields,
+        particles); they are deposited one at a time.
 
     h : np.ndarray[np.float32]
         Array of smoothing lengths of the particles.
@@ -241,6 +245,8 @@ def scatter(
     -------
     np.ndarray[np.float32, np.float32, np.float32]
         Pixel grid of quantity.
+        If ``m`` has several fields, the grids of all fields are stacked along a new
+        first axis.
 
     See Also
     --------

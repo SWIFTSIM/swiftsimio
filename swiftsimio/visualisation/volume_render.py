@@ -25,7 +25,7 @@ from swiftsimio.visualisation._vistools import (
 def render_voxel_grid(
     data: __SWIFTGroupDataset,
     resolution: int,
-    project: str | None = "masses",
+    project: str | list[str] | None = "masses",
     parallel: bool = False,
     rotation_matrix: np.ndarray | None = None,
     rotation_center: cosmo_array | None = None,
@@ -34,7 +34,7 @@ def render_voxel_grid(
     mask: np.ndarray | None = None,
     backend: str = "scatter",
     **kwargs: dict[str, Any],
-) -> cosmo_array:
+) -> cosmo_array | list[cosmo_array]:
     """
     Create a data-field weighted 3D render of a particle dataset as a voxel grid.
 
@@ -46,10 +46,12 @@ def render_voxel_grid(
     resolution : int
         Specifies size of return np.array.
 
-    project : str, optional
+    project : str or list of str, optional
         Data field to be projected. Default is ``"mass"``. If ``None`` then simply
         count number of particles. The result is comoving if this is comoving, else
         it is physical.
+        A list of names projects several fields at once, sharing the kernel
+        evaluations, and returns a list with one result per field.
 
     parallel : bool
         Used to determine if we will create the image in parallel. This
@@ -99,7 +101,7 @@ def render_voxel_grid(
 
     Returns
     -------
-    cosmo_array
+    cosmo_array or list of cosmo_array
         Voxel grid with units of project / length^3, of size ``resolution`` x
         ``resolution`` x ``resolution``. Comoving if ``project`` data are
         comoving, else physical.
@@ -134,7 +136,7 @@ def render_voxel_grid(
         x=normed_x,
         y=normed_y,
         z=normed_z,
-        m=m[mask],
+        m=[field[mask] for field in m] if isinstance(m, list) else m[mask],
         h=hsml[mask] / region_info["x_range"],  # cubic so x_range == y_range == z_range
         res=resolution,
         box_x=region_info["periodic_box_x"],
@@ -154,7 +156,7 @@ def render_voxel_grid(
 def render_gas(
     data: SWIFTDataset,
     resolution: int,
-    project: str | None = "masses",
+    project: str | list[str] | None = "masses",
     parallel: bool = False,
     rotation_matrix: np.ndarray | None = None,
     rotation_center: cosmo_array | None = None,
@@ -163,7 +165,7 @@ def render_gas(
     mask: np.ndarray | None = None,
     backend: str = "scatter",
     **kwargs: dict[str, Any],
-) -> cosmo_array:
+) -> cosmo_array | list[cosmo_array]:
     """
     Create a data-field weighted 3D render of the gas in a SWIFT dataset as a voxel grid.
 
@@ -175,10 +177,12 @@ def render_gas(
     resolution : int
         Specifies size of return np.array.
 
-    project : str, optional
+    project : str or list of str, optional
         Data field to be projected. Default is ``"mass"``. If ``None`` then simply
         count number of particles. The result is comoving if this is comoving, else
         it is physical.
+        A list of names projects several fields at once, sharing the kernel
+        evaluations, and returns a list with one result per field.
 
     parallel : bool
         Used to determine if we will create the image in parallel. This
@@ -228,7 +232,7 @@ def render_gas(
 
     Returns
     -------
-    cosmo_array
+    cosmo_array or list of cosmo_array
         Voxel grid with units of project / length^3, of size ``resolution`` x
         ``resolution`` x ``resolution``. Comoving if ``project`` data are
         comoving, else physical.

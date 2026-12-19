@@ -2,14 +2,66 @@
 
 import numpy as np
 from warnings import warn
-from functools import reduce
+from functools import reduce, wraps
+from inspect import signature
 from typing import Callable, Any
 from swiftsimio.objects import cosmo_array, cosmo_quantity
 from swiftsimio.reader import __SWIFTGroupDataset
 from swiftsimio._array_functions import _copy_cosmo_array_attributes
 
 
-def _get_projection_field(data: __SWIFTGroupDataset, field_name: str) -> cosmo_array:
+def deposit_each_field(backend_func: Callable) -> Callable:
+    """
+    Decorate a backend so that it accepts several fields, depositing one at a time.
+
+    Backends that deposit several fields in one pass accept weights ``m`` of shape
+    (fields, particles) themselves. This lets the other backends accept the same
+    input, by calling the backend once for each field and stacking the results.
+
+    Parameters
+    ----------
+    backend_func : Callable
+        The visualisation backend function to wrap.
+
+    Returns
+    -------
+    Callable
+        The wrapped function.
+    """
+    backend_signature = signature(backend_func)
+
+    @wraps(backend_func)
+    def wrapper(*args: Any, **kwargs: Any) -> np.ndarray:
+        """
+        Call the backend once for each field if ``m`` has several fields.
+
+        Parameters
+        ----------
+        *args : Any
+            Arbitrary arguments for the wrapped function.
+
+        **kwargs : Any
+            Arbitrary kwargs for the wrapped function.
+
+        Returns
+        -------
+        np.ndarray
+            The result of the backend, with the fields along the first axis if ``m``
+            has several fields.
+        """
+        arguments = backend_signature.bind(*args, **kwargs).arguments
+        if np.ndim(arguments["m"]) == 1:
+            return backend_func(*args, **kwargs)
+        return np.stack(
+            [backend_func(**{**arguments, "m": field}) for field in arguments["m"]]
+        )
+
+    return wrapper
+
+
+def _get_projection_field(
+    data: __SWIFTGroupDataset, field_name: str | list[str] | None
+) -> cosmo_array | list[cosmo_array]:
     """
     Fetch the particle field requested for visualisation.
 
@@ -21,14 +73,16 @@ def _get_projection_field(data: __SWIFTGroupDataset, field_name: str) -> cosmo_a
     data : __SWIFTGroupDataset
         The dataset to get the field data from.
 
-    field_name : str
-        The name of the dataset.
+    field_name : str or list of str
+        The name of the dataset, or a list of names to fetch several fields.
 
     Returns
     -------
-    cosmo_array
-        The requested particle field.
+    cosmo_array or list of cosmo_array
+        The requested particle field, or one per name if ``field_name`` is a list.
     """
+    if isinstance(field_name, list):
+        return [_get_projection_field(data, name) for name in field_name]
     if field_name is None:
         return np.ones_like(data.particle_ids)
     return reduce(getattr, field_name.split("."), data)
@@ -213,7 +267,11 @@ def backend_strip_and_restore_cosmo_and_units(
         cosmo_array
             The result with cosmology metadata reattached.
         """
-        comoving = getattr(kwargs["m"], "comoving", None)
+        several_fields = isinstance(kwargs["m"], list)
+        fields = kwargs["m"] if several_fields else [kwargs["m"]]
+        # The rescaled coordinates are the same comoving or physical, so the fields
+        # share one deposit; each field is normalised in its own frame below.
+        comoving = getattr(fields[0], "comoving", None)
         if comoving is True:
             if kwargs["x"].comoving is False or kwargs["y"].comoving is False:
                 warn(
@@ -228,7 +286,6 @@ def backend_strip_and_restore_cosmo_and_units(
                     "lengths. Converting smoothing lengths to comoving."
                 )
             kwargs["h"].convert_to_comoving()
-            converted_norm = norm.to_comoving()
         elif comoving is False:  # don't use else in case None
             if kwargs["x"].comoving or kwargs["y"].comoving:
                 warn(
@@ -243,22 +300,34 @@ def backend_strip_and_restore_cosmo_and_units(
                     "lengths. Converting smoothing lengths to physical."
                 )
             kwargs["h"].convert_to_physical()
-            converted_norm = norm.to_physical()
-        else:
-            converted_norm = 1.0
-        stripped_kwargs = {
-            k: v.to_value(v.units, comoving=v.comoving)
-            if isinstance(v, cosmo_array)
-            else v
-            for k, v in kwargs.items()
-        }
-        return (
-            _copy_cosmo_array_attributes(
-                kwargs["m"],
-                backend_func(*args, **stripped_kwargs).view(cosmo_array),
-                copy_units=True,
+
+        def field_norm(field: object) -> cosmo_quantity | float:
+            field_comoving = getattr(field, "comoving", None)
+            if field_comoving is None:
+                return 1.0
+            return norm.to_comoving() if field_comoving else norm.to_physical()
+
+        def strip(v: object) -> object:
+            return (
+                v.to_value(v.units, comoving=v.comoving)
+                if isinstance(v, cosmo_array)
+                else v
             )
-            / converted_norm
-        )
+
+        stripped_kwargs = {k: strip(v) for k, v in kwargs.items()}
+        if several_fields:
+            # the fields are deposited in one call, which returns one grid per field
+            stripped_kwargs["m"] = np.stack([strip(field) for field in fields])
+        images = backend_func(*args, **stripped_kwargs)
+        if not several_fields:
+            images = [images]
+        images = [
+            _copy_cosmo_array_attributes(
+                field, image.view(cosmo_array), copy_units=True
+            )
+            / field_norm(field)
+            for field, image in zip(fields, images)
+        ]
+        return images if several_fields else images[0]
 
     return wrapper
