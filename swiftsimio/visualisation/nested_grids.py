@@ -11,6 +11,8 @@ on the number of dimensions: assigning particles to hierarchy levels and
 validating and converting the user inputs.
 """
 
+from typing import Any, Callable
+
 import numpy as np
 from numpy.typing import NDArray
 
@@ -150,6 +152,32 @@ def validate_hierarchy(res: int, ntarget: int, nlevels: int) -> tuple:
     return res, ntarget, nlevels
 
 
+def call_with_fields(function: Callable, m: np.ndarray, **kwargs: Any) -> np.ndarray:
+    """
+    Call a nested scatter pipeline with one field or with several.
+
+    The pipelines take weights ``m`` of shape (fields, particles), and deposit the
+    fields after the first only if ``several_fields`` is ``True``.
+
+    Parameters
+    ----------
+    function : Callable
+        The numba pipeline to call.
+    m : np.ndarray
+        Weights of shape (particles,) for one field or (fields, particles).
+    **kwargs : Any
+        The other arguments of ``function``.
+
+    Returns
+    -------
+    np.ndarray
+        The grid, with the fields along a new first axis if ``m`` has several.
+    """
+    if m.ndim == 1:
+        return function(m=m[np.newaxis], several_fields=False, **kwargs)[0]
+    return function(m=m, several_fields=True, **kwargs)
+
+
 def prepare_particle_arrays(positions: dict, m: np.ndarray, h: np.ndarray) -> tuple:
     """
     Validate particle arrays and return typed, contiguous copies.
@@ -164,7 +192,8 @@ def prepare_particle_arrays(positions: dict, m: np.ndarray, h: np.ndarray) -> tu
         Particle positions keyed by axis name (e.g. ``{"x": x, "y": y}``), in
         the order they should be returned.
     m : array-like
-        Particle masses or weights.
+        Particle masses or weights, or an array of shape (fields, particles) to
+        deposit several fields at once.
     h : array-like
         Particle smoothing lengths.
 
@@ -186,7 +215,7 @@ def prepare_particle_arrays(positions: dict, m: np.ndarray, h: np.ndarray) -> tu
     invalid_shapes = [
         f"{name}.shape={array.shape}"
         for name, array in zip(names, arrays)
-        if array.ndim != 1
+        if array.ndim != 1 and not (name == "m" and array.ndim == 2)
     ]
     if invalid_shapes:
         raise ValueError(
@@ -194,7 +223,7 @@ def prepare_particle_arrays(positions: dict, m: np.ndarray, h: np.ndarray) -> tu
             f"Invalid inputs: {', '.join(invalid_shapes)}."
         )
 
-    lengths = tuple(array.size for array in arrays)
+    lengths = tuple(array.shape[-1] for array in arrays)
     if len(set(lengths)) != 1:
         length_details = ", ".join(
             f"{name}={length}" for name, length in zip(names, lengths)
