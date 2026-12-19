@@ -409,6 +409,23 @@ Two scatter backends are available, selected via the ``backend`` argument to
        backend="scatter",  # the default
    )
 
+Several fields at once
+----------------------
+
+``project`` can also be a list of fields. They are deposited together, sharing the
+kernel evaluations, and a list with one result per field is returned, each with its
+own units:
+
+.. code-block:: python
+
+   mass_map, temperature_map = render_gas(
+       data,
+       resolution=1024,
+       project=["masses", "temperatures"],
+   )
+
+This gives the same results as one call per field, in less time.
+
 Lower-level API
 ---------------
 
@@ -458,6 +475,13 @@ raw numpy array (not :class:`~swiftsimio.objects.cosmo_array` or
 need to re-scale this back to your original dimensions to get it in the
 correct units, and do not forget that it now represents the smoothed quantity
 per volume.
+
+All backends can deposit several fields at once: pass ``m`` as an array of shape
+``[number_of_fields, number_of_particles]`` (for example
+``m=np.stack([masses, luminosities])``) and ``out`` will have shape
+``[number_of_fields, res, res, res]``. Apart from ``"nested"``, which deposit
+the fields one at a time, the kernel is then evaluated only once per voxel for all of
+the fields.
 
 If the optional arguments ``box_x``, ``box_y`` and ``box_z`` are provided, they
 should contain the simulation box size in the same re-scaled coordinates as

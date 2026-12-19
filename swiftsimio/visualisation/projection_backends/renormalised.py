@@ -18,7 +18,6 @@ from swiftsimio.visualisation.projection_backends.kernels import (
 from swiftsimio.visualisation.projection_backends.kernels import kernel_gamma
 
 
-@jit(nopython=True, fastmath=True)
 def scatter(
     x: np.float64,
     y: np.float64,
@@ -45,6 +44,8 @@ def scatter(
 
     m : np.ndarray[np.float32]
         Array of masses (or otherwise weights) of the particles.
+        Several fields can be deposited at once by passing an array of shape (fields,
+        particles), which evaluates the kernel only once for all of them.
 
     h : np.ndarray[np.float32]
         Array of smoothing lengths of the particles.
@@ -65,6 +66,8 @@ def scatter(
     -------
     np.ndarray[np.float32, np.float32, np.float32]
         Pixel grid of quantity.
+        If ``m`` has several fields, there is one grid per field along a new first
+        axis.
 
     See Also
     --------
@@ -77,8 +80,36 @@ def scatter(
     improvement. In our testing, using numpy floats and integers is also an improvement
     over using the numba ones.
     """
+    if np.ndim(m) == 1:
+        return _scatter(x, y, m[np.newaxis], h, res, box_x, box_y)[0]
+    return _scatter(x, y, m, h, res, box_x, box_y, True)
+
+
+@jit(nopython=True, fastmath=True)
+def _scatter(
+    x: np.float64,
+    y: np.float64,
+    m: np.float32,
+    h: np.float32,
+    res: int,
+    box_x: np.float64 = 0.0,
+    box_y: np.float64 = 0.0,
+    several_fields: bool = False,
+) -> np.ndarray:
+    """
+    Implement :func:`scatter` for weights ``m`` of shape (fields, particles).
+
+    The first field is deposited exactly as a single field would be. The other
+    fields are only deposited if ``several_fields`` is ``True``. When it is left
+    out, numba removes that code, so a single field is as fast as before.
+    """
     # Output array for our image
-    image = np.zeros((res, res), dtype=np.float32)
+    number_of_fields = m.shape[0]
+    images = np.zeros((number_of_fields, res, res), dtype=np.float32)
+    # the first field is deposited as a single field would be
+    image = images[0]
+    # kernel values along one row of pixels, shared by the other fields
+    kernel_row = np.zeros(res, dtype=np.float32)
     maximal_array_index = np.int32(res) - 1
 
     # Change that integer to a float, we know that our x, y are bounded
@@ -105,7 +136,8 @@ def scatter(
         yshift_min = -1  # y_min is always at y=0
         yshift_max = int(np.ceil(1 / box_y) + 1)  # tile the box to cover [0, 1]
 
-    for x_pos_original, y_pos_original, mass, hsml in zip(x, y, m, h):
+    for particle, (x_pos_original, y_pos_original, hsml) in enumerate(zip(x, y, h)):
+        mass = m[0, particle]
         # loop over periodic copies of this particle
         for xshift in range(xshift_min, xshift_max):
             for yshift in range(yshift_min, yshift_max):
@@ -143,6 +175,11 @@ def scatter(
                         image[particle_cell_x, particle_cell_y] += (
                             mass * inverse_cell_area
                         )
+                        if several_fields:
+                            for field in range(1, number_of_fields):
+                                images[field, particle_cell_x, particle_cell_y] += (
+                                    m[field, particle] * inverse_cell_area
+                                )
                 else:
                     # First calculate the typical normalisation for this kernel in this
                     # segment of the image (use the whole square, including overlap with
@@ -177,6 +214,10 @@ def scatter(
                     # We want sum(W_ij) = 1.0
                     normalisation = inverse_cell_area / normalisation
 
+                    first_cell_y = max(0, particle_cell_y - cells_spanned)
+                    last_cell_y = min(
+                        particle_cell_y + cells_spanned + 1, maximal_array_index + 1
+                    )
                     # Now we loop over the square of cells that the kernel lives in
                     for cell_x in range(
                         # Ensure that the lowest x value is 0, otherwise we'll segfault
@@ -194,13 +235,7 @@ def scatter(
                             np.float32(cell_x) + 0.5
                         ) * pixel_width - np.float32(x_pos)
                         distance_x_2 = distance_x * distance_x
-                        for cell_y in range(
-                            max(0, particle_cell_y - cells_spanned),
-                            min(
-                                particle_cell_y + cells_spanned + 1,
-                                maximal_array_index + 1,
-                            ),
-                        ):
+                        for cell_y in range(first_cell_y, last_cell_y):
                             distance_y = (
                                 np.float32(cell_y) + 0.5
                             ) * pixel_width - np.float32(y_pos)
@@ -212,11 +247,21 @@ def scatter(
                             kernel_eval = normalisation * kernel(r, kernel_width)
 
                             image[cell_x, cell_y] += mass * kernel_eval
+                            if several_fields:
+                                kernel_row[cell_y] = kernel_eval
 
-    return image
+                        if several_fields:
+                            # the other fields reuse the kernel values
+                            for field in range(1, number_of_fields):
+                                field_mass = m[field, particle]
+                                for cell_y in range(first_cell_y, last_cell_y):
+                                    images[field, cell_x, cell_y] += (
+                                        field_mass * kernel_row[cell_y]
+                                    )
+
+    return images
 
 
-@jit(nopython=True, fastmath=True, parallel=True)
 def scatter_parallel(
     x: np.float64,
     y: np.float64,
@@ -244,6 +289,8 @@ def scatter_parallel(
 
     m : np.ndarray[np.float32]
         Array of masses (or otherwise weights) of the particles.
+        Several fields can be deposited at once by passing an array of shape (fields,
+        particles), which evaluates the kernel only once for all of them.
 
     h : np.ndarray[np.float32]
         Array of smoothing lengths of the particles.
@@ -264,6 +311,8 @@ def scatter_parallel(
     -------
     np.ndarray[np.float32, np.float32, np.float32]
         Pixel grid of quantity.
+        If ``m`` has several fields, there is one grid per field along a new first
+        axis.
 
     See Also
     --------
@@ -276,13 +325,36 @@ def scatter_parallel(
     improvement. In our testing, using numpy floats and integers is also an improvement
     over using the numba ones.
     """
+    if np.ndim(m) == 1:
+        return _scatter_parallel(x, y, m[np.newaxis], h, res, box_x, box_y)[0]
+    return _scatter_parallel(x, y, m, h, res, box_x, box_y, True)
+
+
+@jit(nopython=True, fastmath=True, parallel=True)
+def _scatter_parallel(
+    x: np.float64,
+    y: np.float64,
+    m: np.float32,
+    h: np.float32,
+    res: int,
+    box_x: np.float64 = 0.0,
+    box_y: np.float64 = 0.0,
+    several_fields: bool = False,
+) -> np.ndarray:
+    """
+    Implement :func:`scatter_parallel` for weights ``m`` of shape (fields, particles).
+
+    The first field is deposited exactly as a single field would be. The other
+    fields are only deposited if ``several_fields`` is ``True``. When it is left
+    out, numba removes that code, so a single field is as fast as before.
+    """
     # Same as scatter, but executes in parallel! This is actually trivial,
     # we just make NUM_THREADS images and add them together at the end.
 
     number_of_particles = x.size
     core_particles = number_of_particles // NUM_THREADS
 
-    output = np.zeros((res, res), dtype=np.float32)
+    output = np.zeros((m.shape[0], res, res), dtype=np.float32)
 
     for thread in prange(NUM_THREADS):
         # Left edge is easy, just start at 0 and go to 'final'
@@ -296,14 +368,15 @@ def scatter_parallel(
         else:
             right_edge *= core_particles
 
-        output += scatter(
+        output += _scatter(
             x=x[left_edge:right_edge],
             y=y[left_edge:right_edge],
-            m=m[left_edge:right_edge],
+            m=m[:, left_edge:right_edge],
             h=h[left_edge:right_edge],
             res=res,
             box_x=box_x,
             box_y=box_y,
+            several_fields=several_fields,
         )
 
     return output

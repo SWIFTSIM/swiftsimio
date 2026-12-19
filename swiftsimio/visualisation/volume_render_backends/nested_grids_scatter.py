@@ -50,6 +50,7 @@ from numpy.typing import NDArray
 from numba import get_num_threads, njit, prange
 
 from swiftsimio.visualisation.nested_grids import (
+    call_with_fields,
     assign_levels,
     prepare_particle_arrays,
     validate_hierarchy,
@@ -82,6 +83,7 @@ def _deposit_particle_flat(
     level: int,
     bounds_min: NDArray[np.int32],
     bounds_max: NDArray[np.int32],
+    other_fields: tuple | None,
 ) -> None:
     """
     Deposit one particle onto the flat destination array at the given level.
@@ -126,7 +128,19 @@ def _deposit_particle_flat(
         Per-level bounding-box minimum cell indices (updated in-place).
     bounds_max : np.ndarray[int32, shape=(nlevels+1, 3)]
         Per-level bounding-box maximum cell indices (updated in-place).
+    other_fields : tuple or None
+        ``None`` for a single field, in which case numba removes the code for the
+        other fields, so a single field is as fast as before. Otherwise the tuple
+        ``(other_finest, other_coarse, other_masses_icv, other_prefactors,
+        kernel_column)``: the flat finest and coarse arrays of the other fields, of
+        shape (fields - 1, cells) and laid out as ``destination``, the particle's
+        ``mass_icv`` and ``weighted_prefactor`` for each of them, and a workspace
+        of ``level_res`` cells for the kernel values along a column.
     """
+    if other_fields is not None:
+        _, _, other_masses_icv, other_prefactors, kernel_column = other_fields
+        other_destination = other_fields[0] if level == 0 else other_fields[1]
+
     # Positions scaled to cell-index space; float64 for accurate index derivation.
     scaled_x_64 = np.float64(level_res) * x_pos
     scaled_y_64 = np.float64(level_res) * y_pos
@@ -149,6 +163,9 @@ def _deposit_particle_flat(
         ):
             flat_cell = level_offset + (px * level_res + py) * level_res + pz
             destination[flat_cell] += mass_icv
+            if other_fields is not None:
+                for field in range(other_destination.shape[0]):
+                    other_destination[field, flat_cell] += other_masses_icv[field]
             if level != 0:
                 if px < bounds_min[level, 0]:
                     bounds_min[level, 0] = px
@@ -235,6 +252,14 @@ def _deposit_particle_flat(
                 * one_minus_ratio_2
                 * (np.float32(1.0) + np.float32(4.0) * ratio)
             )
+            if other_fields is not None:
+                for field in range(other_destination.shape[0]):
+                    other_destination[field, flat_cell] += (
+                        other_prefactors[field]
+                        * one_minus_ratio_2
+                        * one_minus_ratio_2
+                        * (np.float32(1.0) + np.float32(4.0) * ratio)
+                    )
         return
 
     # General kernel loop in cell-space coordinates.
@@ -294,8 +319,24 @@ def _deposit_particle_flat(
                             * one_minus_ratio_2
                             * (np.float32(1.0) + np.float32(4.0) * ratio)
                         )
+                        if other_fields is not None:
+                            kernel_column[cell_z] = (
+                                one_minus_ratio_2
+                                * one_minus_ratio_2
+                                * (np.float32(1.0) + np.float32(4.0) * ratio)
+                            )
                         flat_cell += 1
                         dz += np.float32(1.0)
+
+                    if other_fields is not None:
+                        # the other fields reuse the kernel values
+                        for field in range(other_destination.shape[0]):
+                            flat_cell = x_base + cell_y * level_res + tight_z_start
+                            for cell_z in range(tight_z_start, tight_z_stop):
+                                other_destination[field, flat_cell] += (
+                                    other_prefactors[field] * kernel_column[cell_z]
+                                )
+                                flat_cell += 1
                 dy_64 += 1.0
                 dy += np.float32(1.0)
         dx_64 += 1.0
@@ -319,6 +360,7 @@ def _scatter_particles(
     box_z: np.float64,
     bounds_min: NDArray[np.int32],
     bounds_max: NDArray[np.int32],
+    other_fields: tuple | None,
 ) -> None:
     """
     Scatter all particles onto their assigned hierarchy levels.
@@ -342,8 +384,9 @@ def _scatter_particles(
         Particle y-positions in [0, 1].
     z : np.ndarray[float64]
         Particle z-positions in [0, 1].
-    m : np.ndarray[float32]
-        Particle masses or weights.
+    m : np.ndarray[float32, shape=(fields, particles)]
+        Particle masses or weights of each field; the first field is deposited to
+        ``finest`` and ``coarse``.
     h : np.ndarray[float32]
         Particle smoothing lengths.
     level_index : np.ndarray[int8]
@@ -366,6 +409,9 @@ def _scatter_particles(
         Per-level bounding-box minimum (updated in-place).
     bounds_max : np.ndarray[int32, shape=(nlevels+1, 3)]
         Per-level bounding-box maximum (updated in-place).
+    other_fields : tuple or None
+        The other fields' hierarchy levels and workspace, see
+        ``_deposit_particle_flat``, or ``None`` for a single field.
     """
     finest_cells = finest.size
 
@@ -383,7 +429,7 @@ def _scatter_particles(
         if level < 0:
             continue
 
-        mass = m[particle]
+        mass = m[0, particle]
         hsml = h[particle]
         if level == 0:
             destination = finest
@@ -410,6 +456,18 @@ def _scatter_particles(
         )
         float_res = np.float32(level_res)
         mass_icv = mass * float_res * float_res * float_res
+        if other_fields is not None:
+            _, _, other_masses_icv, other_prefactors, _ = other_fields
+            for field in range(m.shape[0] - 1):
+                other_mass = m[field + 1, particle]
+                other_prefactors[field] = (
+                    other_mass
+                    * np.float32(kernel_constant)
+                    * inverse_kernel_width
+                    * inverse_kernel_width
+                    * inverse_kernel_width
+                )
+                other_masses_icv[field] = other_mass * float_res * float_res * float_res
         kernel_width_64 = np.float64(kernel_width)
         radius_cells_64 = kernel_width_64 * np.float64(level_res)
 
@@ -473,6 +531,7 @@ def _scatter_particles(
                         level,
                         bounds_min,
                         bounds_max,
+                        other_fields,
                     )
 
 
@@ -717,6 +776,7 @@ def _scatter_serial_chunk(
     box_z: np.float64,
     ntarget: int,
     nlevels: int,
+    several_fields: bool = False,
 ) -> np.ndarray:
     """
     Run the complete serial nested scatter pipeline on one particle chunk.
@@ -734,8 +794,8 @@ def _scatter_serial_chunk(
         Particle y-positions for this chunk, in [0, 1].
     z : np.ndarray[float64]
         Particle z-positions for this chunk, in [0, 1].
-    m : np.ndarray[float32]
-        Particle masses or weights for this chunk.
+    m : np.ndarray[float32, shape=(fields, particles)]
+        Particle masses or weights for this chunk, one row per field.
     h : np.ndarray[float32]
         Smoothing lengths for this chunk.
     res : int
@@ -750,14 +810,21 @@ def _scatter_serial_chunk(
         Target kernel support radius, in cells, at the assigned level.
     nlevels : int
         Maximum hierarchy depth.
+    several_fields : bool
+        Whether ``m`` has more than one field. For one field, numba removes the
+        code for the other fields, so a single field is as fast as before.
 
     Returns
     -------
-    np.ndarray[float32, shape=(res, res, res)]
+    np.ndarray[float32, shape=(fields, res, res, res)]
         Partial voxel grid for this chunk.
     """
+    # particles are skipped if all of their fields are zero
+    level_weights = m[0]
+    if several_fields:
+        level_weights = np.abs(m).sum(axis=0)
     level_index, active_nlevels_val = assign_levels(
-        h, m, res, ntarget, nlevels, kernel_gamma
+        h, level_weights, res, ntarget, nlevels, kernel_gamma
     )
     active_nlevels = np.int32(active_nlevels_val)
 
@@ -766,11 +833,15 @@ def _scatter_serial_chunk(
     )
 
     finest_cells = np.int64(res) * np.int64(res) * np.int64(res)
-    finest = np.zeros(finest_cells, dtype=np.float32)
+    finest_fields = np.zeros((m.shape[0], finest_cells), dtype=np.float32)
     n_coarse = total_cells - finest_cells
-    coarse = np.zeros(
-        n_coarse if n_coarse > np.int64(0) else np.int64(1), dtype=np.float32
+    coarse_fields = np.zeros(
+        (m.shape[0], n_coarse if n_coarse > np.int64(0) else np.int64(1)),
+        dtype=np.float32,
     )
+    # the first field is deposited as a single field would be
+    finest = finest_fields[0]
+    coarse = coarse_fields[0]
 
     bounds_min = np.empty((active_nlevels + 1, 3), dtype=np.int32)
     bounds_max = np.full((active_nlevels + 1, 3), np.int32(-1), dtype=np.int32)
@@ -780,7 +851,7 @@ def _scatter_serial_chunk(
         bounds_min[level, 1] = lr
         bounds_min[level, 2] = lr
 
-    _scatter_particles(
+    particles = (
         x,
         y,
         z,
@@ -797,17 +868,30 @@ def _scatter_serial_chunk(
         bounds_min,
         bounds_max,
     )
+    if several_fields:
+        other_fields = (
+            finest_fields[1:],
+            coarse_fields[1:],
+            np.empty(m.shape[0] - 1, dtype=np.float32),
+            np.empty(m.shape[0] - 1, dtype=np.float32),
+            np.empty(res, dtype=np.float32),
+        )
+        _scatter_particles(*particles, other_fields)
+    else:
+        # numba removes the code for the other fields when they are None
+        _scatter_particles(*particles, None)
 
-    _collapse_serial_flat(
-        finest,
-        coarse,
-        level_offsets,
-        level_resolutions,
-        active_nlevels,
-        bounds_min,
-        bounds_max,
-    )
-    return finest.reshape((res, res, res))
+    for field in range(m.shape[0] if several_fields else 1):
+        _collapse_serial_flat(
+            finest_fields[field],
+            coarse_fields[field],
+            level_offsets,
+            level_resolutions,
+            active_nlevels,
+            bounds_min,
+            bounds_max,
+        )
+    return finest_fields.reshape((m.shape[0], res, res, res))
 
 
 @njit(fastmath=True, parallel=True)
@@ -823,6 +907,7 @@ def _scatter_parallel_impl(
     box_z: np.float64 = np.float64(0.0),
     ntarget: int = 6,
     nlevels: int = 4,
+    several_fields: bool = False,
 ) -> np.ndarray:
     """
     Parallel nested multi-resolution scatter.
@@ -845,8 +930,8 @@ def _scatter_parallel_impl(
         Particle y-positions; contiguous, in [0, 1].
     z : np.ndarray[float64]
         Particle z-positions; contiguous, in [0, 1].
-    m : np.ndarray[float32]
-        Contiguous particle masses or weights.
+    m : np.ndarray[float32, shape=(fields, particles)]
+        Contiguous particle masses or weights, one row per field.
     h : np.ndarray[float32]
         Contiguous particle smoothing lengths.
     res : int
@@ -861,10 +946,13 @@ def _scatter_parallel_impl(
         Target kernel support radius, in cells.
     nlevels : int
         Maximum hierarchy depth.
+    several_fields : bool
+        Whether ``m`` has more than one field. For one field, numba removes the
+        code for the other fields, so a single field is as fast as before.
 
     Returns
     -------
-    np.ndarray[float32, shape=(res, res, res)]
+    np.ndarray[float32, shape=(fields, res, res, res)]
         Voxel grid of the projected quantity.
 
     See Also
@@ -874,7 +962,7 @@ def _scatter_parallel_impl(
     number_of_particles = x.size
     number_of_chunks = min(get_num_threads(), number_of_particles)
 
-    output = np.zeros((res, res, res), dtype=np.float32)
+    output = np.zeros((m.shape[0], res, res, res), dtype=np.float32)
 
     for chunk in prange(number_of_chunks):
         left_edge = chunk * number_of_particles // number_of_chunks
@@ -884,7 +972,7 @@ def _scatter_parallel_impl(
             x[left_edge:right_edge],
             y[left_edge:right_edge],
             z[left_edge:right_edge],
-            m[left_edge:right_edge],
+            m[:, left_edge:right_edge],
             h[left_edge:right_edge],
             res,
             box_x,
@@ -892,6 +980,7 @@ def _scatter_parallel_impl(
             box_z,
             ntarget,
             nlevels,
+            several_fields,
         )
     return output
 
@@ -993,6 +1082,8 @@ def scatter(
 
     m : np.ndarray[np.float32]
         Array of masses (or otherwise weights) of the particles.
+        Several fields can be deposited at once by passing an array of shape (fields,
+        particles), which evaluates the kernel only once for all of them.
 
     h : np.ndarray[np.float32]
         Array of smoothing lengths of the particles.
@@ -1024,6 +1115,8 @@ def scatter(
     -------
     np.ndarray[np.float32, shape=(res, res, res)]
         Voxel grid of the projected quantity.
+        If ``m`` has several fields, the grids of all fields are stacked along a new
+        first axis.
 
     See Also
     --------
@@ -1032,18 +1125,19 @@ def scatter(
     x, y, z, m, h, res, ntarget, nlevels = _prepare(
         x, y, z, m, h, res, ntarget, nlevels
     )
-    return _scatter_serial_chunk(
-        x,
-        y,
-        z,
+    return call_with_fields(
+        _scatter_serial_chunk,
         m,
-        h,
-        res,
-        np.float64(box_x),
-        np.float64(box_y),
-        np.float64(box_z),
-        ntarget,
-        nlevels,
+        x=x,
+        y=y,
+        z=z,
+        h=h,
+        res=res,
+        box_x=np.float64(box_x),
+        box_y=np.float64(box_y),
+        box_z=np.float64(box_z),
+        ntarget=ntarget,
+        nlevels=nlevels,
     )
 
 
@@ -1079,6 +1173,8 @@ def scatter_parallel(
 
     m : np.ndarray[np.float32]
         Array of masses (or otherwise weights) of the particles.
+        Several fields can be deposited at once by passing an array of shape (fields,
+        particles), which evaluates the kernel only once for all of them.
 
     h : np.ndarray[np.float32]
         Array of smoothing lengths of the particles.
@@ -1110,6 +1206,8 @@ def scatter_parallel(
     -------
     np.ndarray[np.float32, shape=(res, res, res)]
         Voxel grid of the projected quantity.
+        If ``m`` has several fields, the grids of all fields are stacked along a new
+        first axis.
 
     See Also
     --------
@@ -1122,11 +1220,20 @@ def scatter_parallel(
     box_y = np.float64(box_y)
     box_z = np.float64(box_z)
 
-    if get_num_threads() == 1:
-        return _scatter_serial_chunk(
-            x, y, z, m, h, res, box_x, box_y, box_z, ntarget, nlevels
-        )
-
-    return _scatter_parallel_impl(
-        x, y, z, m, h, res, box_x, box_y, box_z, ntarget, nlevels
+    pipeline = (
+        _scatter_serial_chunk if get_num_threads() == 1 else _scatter_parallel_impl
+    )
+    return call_with_fields(
+        pipeline,
+        m,
+        x=x,
+        y=y,
+        z=z,
+        h=h,
+        res=res,
+        box_x=box_x,
+        box_y=box_y,
+        box_z=box_z,
+        ntarget=ntarget,
+        nlevels=nlevels,
     )

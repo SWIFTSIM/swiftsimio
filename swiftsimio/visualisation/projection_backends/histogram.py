@@ -8,7 +8,6 @@ import numpy as np
 from swiftsimio.accelerated import jit, NUM_THREADS, prange
 
 
-@jit(nopython=True, fastmath=True)
 def scatter(
     x: np.float64,
     y: np.float64,
@@ -35,6 +34,8 @@ def scatter(
 
     m : np.ndarray[np.float32]
         Array of masses (or otherwise weights) of the particles.
+        Several fields can be deposited at once by passing an array of shape (fields,
+        particles).
 
     h : np.ndarray[np.float32]
         Array of smoothing lengths of the particles.
@@ -55,6 +56,8 @@ def scatter(
     -------
     np.ndarray[np.float32, np.float32, np.float32]
         Pixel grid of quantity.
+        If ``m`` has several fields, there is one grid per field along a new first
+        axis.
 
     See Also
     --------
@@ -67,8 +70,34 @@ def scatter(
     improvement. In our testing, using numpy floats and integers is also an improvement
     over using the numba ones.
     """
+    if np.ndim(m) == 1:
+        return _scatter(x, y, m[np.newaxis], h, res, box_x, box_y)[0]
+    return _scatter(x, y, m, h, res, box_x, box_y, True)
+
+
+@jit(nopython=True, fastmath=True)
+def _scatter(
+    x: np.float64,
+    y: np.float64,
+    m: np.float32,
+    h: np.float32,
+    res: int,
+    box_x: np.float64 = 0.0,
+    box_y: np.float64 = 0.0,
+    several_fields: bool = False,
+) -> np.ndarray:
+    """
+    Implement :func:`scatter` for weights ``m`` of shape (fields, particles).
+
+    The first field is deposited exactly as a single field would be. The other
+    fields are only deposited if ``several_fields`` is ``True``. When it is left
+    out, numba removes that code, so a single field is as fast as before.
+    """
     # Output array for our image
-    image = np.zeros((res, res), dtype=np.float64)
+    number_of_fields = m.shape[0]
+    images = np.zeros((number_of_fields, res, res), dtype=np.float64)
+    # the first field is deposited as a single field would be
+    image = images[0]
     maximal_array_index = np.int32(res) - 1
 
     # Change that integer to a float, we know that our x, y are bounded
@@ -91,7 +120,8 @@ def scatter(
         yshift_min = -1  # y_min is always at y=0
         yshift_max = int(np.ceil(1 / box_y) + 1)  # tile the box to cover [0, 1]
 
-    for x_pos_original, y_pos_original, mass in zip(x, y, m):
+    for particle, (x_pos_original, y_pos_original) in enumerate(zip(x, y)):
+        mass = m[0, particle]
         # loop over periodic copies of this particle
         for xshift in range(xshift_min, xshift_max):
             for yshift in range(yshift_min, yshift_max):
@@ -111,11 +141,15 @@ def scatter(
                     image[particle_cell_x, particle_cell_y] += (
                         np.float64(mass) * inverse_cell_area
                     )
+                    if several_fields:
+                        for field in range(1, number_of_fields):
+                            images[field, particle_cell_x, particle_cell_y] += (
+                                np.float64(m[field, particle]) * inverse_cell_area
+                            )
 
-    return image
+    return images
 
 
-@jit(nopython=True, fastmath=True, parallel=True)
 def scatter_parallel(
     x: np.float64,
     y: np.float64,
@@ -142,6 +176,8 @@ def scatter_parallel(
 
     m : np.ndarray[np.float32]
         Array of masses (or otherwise weights) of the particles.
+        Several fields can be deposited at once by passing an array of shape (fields,
+        particles).
 
     h : np.ndarray[np.float32]
         Array of smoothing lengths of the particles.
@@ -162,6 +198,8 @@ def scatter_parallel(
     -------
     np.ndarray[np.float32, np.float32, np.float32]
         Pixel grid of quantity.
+        If ``m`` has several fields, there is one grid per field along a new first
+        axis.
 
     See Also
     --------
@@ -174,13 +212,36 @@ def scatter_parallel(
     improvement. In our testing, using numpy floats and integers is also an improvement
     over using the numba ones.
     """
+    if np.ndim(m) == 1:
+        return _scatter_parallel(x, y, m[np.newaxis], h, res, box_x, box_y)[0]
+    return _scatter_parallel(x, y, m, h, res, box_x, box_y, True)
+
+
+@jit(nopython=True, fastmath=True, parallel=True)
+def _scatter_parallel(
+    x: np.float64,
+    y: np.float64,
+    m: np.float32,
+    h: np.float32,
+    res: int,
+    box_x: np.float64 = 0.0,
+    box_y: np.float64 = 0.0,
+    several_fields: bool = False,
+) -> np.ndarray:
+    """
+    Implement :func:`scatter_parallel` for weights ``m`` of shape (fields, particles).
+
+    The first field is deposited exactly as a single field would be. The other
+    fields are only deposited if ``several_fields`` is ``True``. When it is left
+    out, numba removes that code, so a single field is as fast as before.
+    """
     # Same as scatter, but executes in parallel! This is actually trivial,
     # we just make NUM_THREADS images and add them together at the end.
 
     number_of_particles = x.size
     core_particles = number_of_particles // NUM_THREADS
 
-    output = np.zeros((res, res), dtype=np.float64)
+    output = np.zeros((m.shape[0], res, res), dtype=np.float64)
 
     for thread in prange(NUM_THREADS):
         # Left edge is easy, just start at 0 and go to 'final'
@@ -194,14 +255,15 @@ def scatter_parallel(
         else:
             right_edge *= core_particles
 
-        output += scatter(
+        output += _scatter(
             x=x[left_edge:right_edge],
             y=y[left_edge:right_edge],
-            m=m[left_edge:right_edge],
+            m=m[:, left_edge:right_edge],
             h=h[left_edge:right_edge],
             res=res,
             box_x=box_x,
             box_y=box_y,
+            several_fields=several_fields,
         )
 
     return output
