@@ -25,8 +25,14 @@ projections use the 2D form of the kernel with the 2D :math:`\gamma`, as
 Choosing a kernel
 -----------------
 
-All of the high-level functions use the Wendland-C2 kernel unless told
-otherwise. To choose another kernel, pass ``kernel``:
+By default, the high-level functions use the kernel the simulation was run with,
+which SWIFT records in the snapshot metadata as
+``data.metadata.hydro_scheme["Kernel function"]``. If the snapshot does not
+record a kernel, or records one not in the table, they use Wendland-C2 and issue
+a warning. The kernel found in a snapshot is given by
+:func:`~swiftsimio.visualisation.kernels.kernel_from_metadata`.
+
+To use a different kernel, pass ``kernel``:
 
 .. code-block:: python
 
@@ -35,26 +41,24 @@ otherwise. To choose another kernel, pass ``kernel``:
 
    data = load("cosmo_volume_example.hdf5")
 
+   image = project_gas(data, resolution=1024)  # the simulation's kernel
    image = project_gas(data, resolution=1024, kernel="quintic_spline")
    slice_image = slice_gas(data, resolution=1024, kernel="cubic_spline")
    voxels = render_gas(data, resolution=256, kernel="wendland_C4")
 
 The SWIFT names in the table are also accepted (ignoring case, spaces, hyphens
-and the bracketed ``M4``/``M5``/``M6``), so the kernel the simulation was run
-with can be used directly:
-
-.. code-block:: python
-
-   image = project_gas(
-       data, resolution=1024, kernel=data.metadata.hydro_scheme["Kernel function"]
-   )
+and the bracketed ``M4``/``M5``/``M6``).
 
 The ``kernel`` argument works with every backend that uses a kernel, including
 ``nested``, except the ``gpu`` projection backend. That backend is currently
 broken (see `issue #229 <https://github.com/SWIFTSIM/swiftsimio/issues/229>`_)
-and only supports Wendland-C2; asking it for another kernel raises a
+and only supports Wendland-C2: by default it uses Wendland-C2 (with a warning if
+the simulation used another kernel), and asking it for another kernel raises a
 ``ValueError``. The ``histogram`` projection backend and the
 ``nearest_neighbours`` slice backend do not use a kernel and ignore it.
+
+The backend functions below do not see the snapshot, so they always default to
+Wendland-C2.
 
 Low-level API
 -------------

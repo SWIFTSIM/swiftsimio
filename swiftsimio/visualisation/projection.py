@@ -1,5 +1,6 @@
 """Calls functions from `projection_backends`."""
 
+import warnings
 from typing import Any
 
 import numpy as np
@@ -8,7 +9,12 @@ from swiftsimio import SWIFTDataset, cosmo_array
 from swiftsimio.reader import __SWIFTGroupDataset
 from swiftsimio.visualisation.projection_backends import backends, backends_parallel
 from swiftsimio.visualisation.smoothing_length import backends_get_hsml
-from swiftsimio.visualisation.kernels import specialise_for_kernel
+from swiftsimio.visualisation.kernels import (
+    get_kernel_id,
+    kernel_from_metadata,
+    kernel_names,
+    specialise_for_kernel,
+)
 from swiftsimio.visualisation._vistools import (
     _get_projection_field,
     _get_region_info,
@@ -28,7 +34,7 @@ def project_pixel_grid(
     parallel: bool = False,
     backend: str = "fast",
     periodic: bool = True,
-    kernel: str = "wendland_C2",
+    kernel: str | None = None,
     **kwargs: dict[str, Any],
 ) -> cosmo_array:
     r"""
@@ -93,11 +99,15 @@ def project_pixel_grid(
         SPH kernel used to smooth the particles: one of ``"wendland_C2"``,
         ``"cubic_spline"``, ``"quartic_spline"``, ``"quintic_spline"``,
         ``"wendland_C4"`` or ``"wendland_C6"`` (see
-        :mod:`swiftsimio.visualisation.kernels`). Defaults to ``"wendland_C2"``.
-        To use the kernel the simulation was run with, pass
-        ``data.metadata.hydro_scheme["Kernel function"]``. Ignored by the
+        :mod:`swiftsimio.visualisation.kernels`), or SWIFT's own name for one
+        (e.g. ``"Cubic spline (M4)"``). Defaults to ``None``, which uses the
+        kernel the simulation was run with, as recorded in
+        ``data.metadata.hydro_scheme["Kernel function"]``, falling back to
+        ``"wendland_C2"`` with a warning if the snapshot does not record a
+        supported kernel. Ignored by the
         ``"histogram"`` backend. The ``"gpu"`` backend only supports
-        ``"wendland_C2"``.
+        ``"wendland_C2"``: it uses it instead of the snapshot's kernel (with a
+        warning) and raises a ``ValueError`` if another kernel is requested.
 
     **kwargs : dict[str, Any]
         Additional keyword arguments passed through to the backend function,
@@ -169,6 +179,16 @@ def project_pixel_grid(
     norm = region_info["x_range"] * region_info["y_range"]
     backend_func = (backends_parallel if parallel else backends)[backend]
     if backend != "histogram":
+        if kernel is None:
+            kernel = kernel_from_metadata(data.metadata)
+            if backend == "gpu" and get_kernel_id(kernel) != 0:
+                warnings.warn(
+                    f"The gpu backend only supports the {kernel_names[0]} kernel; "
+                    f"using it instead of the snapshot's {kernel} kernel.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                kernel = kernel_names[0]
         backend_func = specialise_for_kernel(backend_func, kernel)
     image = backend_strip_and_restore_cosmo_and_units(backend_func, norm=norm)(
         **backend_kwargs, **kwargs
@@ -197,7 +217,7 @@ def project_gas(
     parallel: bool = False,
     backend: str = "fast",
     periodic: bool = True,
-    kernel: str = "wendland_C2",
+    kernel: str | None = None,
     **kwargs: dict[str, Any],
 ) -> cosmo_array:
     r"""
@@ -262,11 +282,15 @@ def project_gas(
         SPH kernel used to smooth the particles: one of ``"wendland_C2"``,
         ``"cubic_spline"``, ``"quartic_spline"``, ``"quintic_spline"``,
         ``"wendland_C4"`` or ``"wendland_C6"`` (see
-        :mod:`swiftsimio.visualisation.kernels`). Defaults to ``"wendland_C2"``.
-        To use the kernel the simulation was run with, pass
-        ``data.metadata.hydro_scheme["Kernel function"]``. Ignored by the
+        :mod:`swiftsimio.visualisation.kernels`), or SWIFT's own name for one
+        (e.g. ``"Cubic spline (M4)"``). Defaults to ``None``, which uses the
+        kernel the simulation was run with, as recorded in
+        ``data.metadata.hydro_scheme["Kernel function"]``, falling back to
+        ``"wendland_C2"`` with a warning if the snapshot does not record a
+        supported kernel. Ignored by the
         ``"histogram"`` backend. The ``"gpu"`` backend only supports
-        ``"wendland_C2"``.
+        ``"wendland_C2"``: it uses it instead of the snapshot's kernel (with a
+        warning) and raises a ``ValueError`` if another kernel is requested.
 
     **kwargs : dict[str, Any]
         Additional keyword arguments passed through to the backend function,

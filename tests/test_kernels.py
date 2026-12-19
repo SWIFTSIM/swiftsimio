@@ -1,13 +1,17 @@
 """Tests of the selectable SPH kernels used by the visualisation tools."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from swiftsimio import load
+from swiftsimio.optional_packages import CudaSupportError
 from swiftsimio.visualisation import project_gas, render_gas, slice_gas
 from swiftsimio.visualisation.kernels import (
     get_kernel_id,
     get_kernel_name,
+    kernel_from_metadata,
     kernel_constant_2d,
     kernel_constant_3d,
     kernel_gamma_2d,
@@ -263,18 +267,22 @@ def test_frontends_accept_kernel(cosmological_volume_only_single_local):
     data = load(cosmological_volume_only_single_local)
     snapshot_kernel = data.metadata.hydro_scheme["Kernel function"]
 
+    # The test snapshot was not run with Wendland-C2, so the default is visible
+    assert get_kernel_id(snapshot_kernel) != 0
+
     for function, resolution in [(project_gas, 64), (slice_gas, 64), (render_gas, 16)]:
         default = function(data, resolution)
+        # By default the kernel the simulation used is taken from the metadata...
         np.testing.assert_array_equal(
-            default, function(data, resolution, kernel="wendland_C2")
+            default, function(data, resolution, kernel=snapshot_kernel)
         )
-        assert not np.allclose(
-            default, function(data, resolution, kernel="wendland_C6")
-        )
-        # SWIFT's metadata string selects the kernel the simulation used
         np.testing.assert_array_equal(
-            function(data, resolution, kernel=snapshot_kernel),
+            default,
             function(data, resolution, kernel=get_kernel_name(snapshot_kernel)),
+        )
+        # ...and an explicit kernel overrides it
+        assert not np.allclose(
+            default, function(data, resolution, kernel="wendland_C2")
         )
 
     # Backends without a kernel ignore the argument
@@ -293,3 +301,44 @@ def test_backend_without_kernel_choice(backend):
     assert specialise_for_kernel(function, "wendland_C2") is function
     with pytest.raises(ValueError, match="only supports"):
         specialise_for_kernel(function, "cubic_spline")
+
+
+@pytest.mark.parametrize(
+    "hydro_scheme, expected",
+    [
+        ({"Kernel function": b"Quintic spline (M6)"}, "quintic_spline"),
+        ({"Kernel function": np.array([b"Cubic spline (M4)"])}, "cubic_spline"),
+        ({"Kernel function": "Wendland C6"}, "wendland_C6"),
+    ],
+)
+def test_kernel_from_metadata(hydro_scheme, expected):
+    """The kernel SWIFT records in the snapshot metadata is recognised."""
+    metadata = SimpleNamespace(hydro_scheme=hydro_scheme)
+    assert kernel_from_metadata(metadata) == expected
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        SimpleNamespace(),
+        SimpleNamespace(hydro_scheme=None),
+        SimpleNamespace(hydro_scheme={}),
+        SimpleNamespace(hydro_scheme={"Kernel function": b"Gaussian"}),
+    ],
+)
+def test_kernel_from_metadata_fallback(metadata):
+    """Without a supported kernel in the metadata, Wendland-C2 is used with a warning."""
+    with pytest.warns(RuntimeWarning, match="wendland_C2"):
+        assert kernel_from_metadata(metadata) == "wendland_C2"
+
+
+def test_gpu_backend_default_kernel(cosmological_volume_only_single_local):
+    """By default the gpu backend falls back to Wendland-C2 with a warning."""
+    data = load(cosmological_volume_only_single_local)
+    with pytest.warns(RuntimeWarning, match="gpu backend only supports"):
+        try:
+            project_gas(data, 64, backend="gpu")
+        except CudaSupportError:
+            pass  # the warning is issued before the backend needs CUDA
+    with pytest.raises(ValueError, match="only supports"):
+        project_gas(data, 64, backend="gpu", kernel="cubic_spline")

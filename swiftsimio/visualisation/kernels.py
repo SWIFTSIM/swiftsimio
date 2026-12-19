@@ -21,6 +21,7 @@ below); use :func:`get_kernel_id` to turn a kernel name into its id, and
 kernel as fast as the default one.
 """
 
+import warnings
 from types import FunctionType
 from typing import Callable
 
@@ -46,6 +47,7 @@ __all__ = [
     "kernel_constant_2d",
     "get_kernel_id",
     "get_kernel_name",
+    "kernel_from_metadata",
     "kernel_shape",
     "specialise_for_kernel",
 ]
@@ -169,6 +171,49 @@ def get_kernel_name(kernel: str | int | bytes) -> str:
         The canonical name, an entry of :data:`kernel_names`.
     """
     return kernel_names[get_kernel_id(kernel)]
+
+
+def kernel_from_metadata(metadata: object) -> str:
+    """
+    Return the kernel a SWIFT run used, as recorded in its snapshot metadata.
+
+    SWIFT writes the kernel to the ``HydroScheme`` group of each snapshot as
+    ``"Kernel function"`` (e.g. ``"Quintic spline (M6)"``). If it is missing, or
+    is not one of the kernels in :data:`kernel_names`, Wendland-C2 is returned
+    and a warning is issued.
+
+    Parameters
+    ----------
+    metadata : SWIFTMetadata
+        The snapshot metadata, e.g. ``data.metadata``.
+
+    Returns
+    -------
+    str
+        The canonical name of the kernel, an entry of :data:`kernel_names`.
+    """
+    try:
+        snapshot_kernel = metadata.hydro_scheme["Kernel function"]
+    except (AttributeError, KeyError, TypeError):
+        warnings.warn(
+            "The snapshot does not record which SPH kernel was used; using "
+            f"{kernel_names[0]}. Pass kernel= to choose one.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        return kernel_names[0]
+    if isinstance(snapshot_kernel, np.ndarray):
+        snapshot_kernel = snapshot_kernel.flat[0]
+    try:
+        return get_kernel_name(snapshot_kernel)
+    except ValueError:
+        warnings.warn(
+            f"The snapshot's SPH kernel {snapshot_kernel!r} is not supported; using "
+            f"{kernel_names[0]}. Pass kernel= to choose one.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        return kernel_names[0]
 
 
 @_jitable
